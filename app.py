@@ -102,6 +102,26 @@ def toggle_job_hidden(job_id: int, is_hidden: bool) -> None:
     refresh_data_cache()
 
 
+def reset_all_filters() -> None:
+    """사이드바의 모든 필터 세션 상태를 제거해 기본값(전체 보기)으로 초기화."""
+    for filter_key in (
+        "filter_search_query",
+        "filter_search_mode",
+        "filter_exclude_query",
+        "filter_min_match_score",
+        "filter_positions",
+        "filter_career_range",
+        "filter_include_null_career",
+        "filter_sources",
+        "filter_statuses",
+        "filter_exclude_expired",
+        "filter_bookmarked_only",
+        "filter_recent_7_days",
+        "filter_show_hidden",
+    ):
+        st.session_state.pop(filter_key, None)
+
+
 def handle_table_hide_click() -> None:
     """테이블 행의 숨김/복구 ButtonColumn 클릭 콜백."""
     click = st.session_state.get("row_hide_action")
@@ -699,7 +719,7 @@ if run_crawl_clicked or quick_start_clicked:
                 f"수집 완료 ({datetime.now().strftime('%H:%M:%S')}): 신규 공고 {added_cnt}건이 추가되고 중복 병합·점수화가 반영되었습니다."
             )
             refresh_data_cache()
-            jobs_df, stats = load_jobs_data(str(DB_PATH))
+            st.rerun()
         else:
             st.session_state["last_crawl_summary"] = f"수집 오류 발생 (종료 코드 {rc})"
 
@@ -866,11 +886,47 @@ else:
         )
 
     if filtered_df.empty:
-        st.info(
-            "현재 필터 조건에 일치하는 공고가 없습니다. 사이드바 필터를 완화하거나 신규 공고 수집을 실행해 보세요.",
-            title="검색 결과 없음",
-            icon=":material/search_off:",
-        )
+        active_filter_notes: list[str] = []
+        if search_query.strip():
+            active_filter_notes.append(f"키워드 검색='{search_query.strip()}' ({search_mode})")
+        if exclude_query.strip():
+            active_filter_notes.append(f"제외 키워드='{exclude_query.strip()}'")
+        if min_match_score > 0:
+            active_filter_notes.append(f"최소 매칭 점수 >= {min_match_score}점")
+        if not selected_positions:
+            active_filter_notes.append("직급 필터 미선택(0개)")
+        elif len(selected_positions) < len(available_positions):
+            active_filter_notes.append(f"직급={', '.join(selected_positions)}")
+        if career_range != (0, 20) or not include_null_career:
+            active_filter_notes.append(
+                f"경력 {career_range[0]}~{career_range[1]}년 (미표기 {'포함' if include_null_career else '제외'})"
+            )
+        if not selected_sources:
+            active_filter_notes.append("플랫폼 필터 미선택(0개)")
+        elif len(selected_sources) < len(available_sources):
+            active_filter_notes.append(f"플랫폼={', '.join(selected_sources)}")
+        if not selected_statuses:
+            active_filter_notes.append("지원 진행 상태 미선택(0개)")
+        elif len(selected_statuses) < len(APPLICATION_STATUS_OPTIONS):
+            active_filter_notes.append(f"진행상태={', '.join(selected_statuses)}")
+        if bookmarked_only:
+            active_filter_notes.append("즐겨찾기 공고만 보기=ON")
+        if recent_7_days_only:
+            active_filter_notes.append("최근 7일 이내만 보기=ON")
+
+        msg = "현재 필터 조건에 일치하는 공고가 없습니다."
+        if active_filter_notes and int(stats.get("total", 0)) > 0:
+            msg += f"\n\n**현재 적용 중인 필터**: {' · '.join(active_filter_notes)}"
+        st.info(msg, title="검색 결과 없음", icon=":material/search_off:")
+
+        if int(stats.get("total", 0)) > 0:
+            st.button(
+                "모든 필터 초기화 (전체 공고 보기)",
+                icon=":material/filter_alt_off:",
+                type="primary",
+                on_click=reset_all_filters,
+                key="btn_reset_all_filters_main",
+            )
     else:
         st.caption(
             f"필터링 결과: 총 **{len(filtered_df):,}건** "
