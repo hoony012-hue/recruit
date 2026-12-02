@@ -43,11 +43,15 @@ position_rules:
     - "Lead"
     - "Head"
     - "Manager"
+  "차장/부장":
+    - "부장"
+    - "차장"
+    - "차부장"
+    - "부장급"
+    - "차장급"
   "수석/책임/시니어":
     - "수석"
     - "책임"
-    - "차장"
-    - "부장"
     - "Senior"
     - "Principal"
 
@@ -69,6 +73,7 @@ notification:
   target_positions:
     - "임원/C-Level"
     - "팀장/리드"
+    - "차장/부장"
     - "수석/책임/시니어"
   must_include_keywords: []     # 비어있으면 전체 검색 키워드 대상, 입력 시 해당 키워드 포함 공고만 우선 추출
   output_html_report: true      # 수집 완료 시 reports/daily_report_YYYYMMDD.html 자동 생성

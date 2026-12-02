@@ -271,6 +271,12 @@ class BaseScraper(ABC):
 
         return None
 
+    # 한국어 직급 오탐 방지용 정규식 예외 (예: 주차장/내부장비 등)
+    KOREAN_BOUNDARY_PATTERNS: dict[str, str] = {
+        "차장": r"(?<![주세승하정열폐])차장",
+        "부장": r"(?<![내외일전세하상])부장",
+    }
+
     def _match_position_rules(self, text: str) -> Optional[str]:
         if not text:
             return None
@@ -285,6 +291,9 @@ class BaseScraper(ABC):
                     else:
                         pattern = rf"(?<![A-Za-z]){re.escape(kw)}"
                     if re.search(pattern, text, re.IGNORECASE):
+                        return level
+                elif kw in self.KOREAN_BOUNDARY_PATTERNS:
+                    if re.search(self.KOREAN_BOUNDARY_PATTERNS[kw], text):
                         return level
                 else:
                     if kw.lower() in text_lower:
@@ -315,7 +324,10 @@ class BaseScraper(ABC):
                 for line in description.splitlines()
                 if any(
                     hint in line
-                    for hint in ("모집", "직급", "직책", "포지션", "자격", "역할", "담당", "리드", "팀장", "임원", "수석", "책임")
+                    for hint in (
+                        "모집", "직급", "직책", "직위", "포지션", "자격", "역할",
+                        "담당", "리드", "팀장", "임원", "차장", "부장", "수석", "책임",
+                    )
                 )
             ]
             candidate_text = "\n".join(relevant_lines[:15]) if relevant_lines else description[:500]

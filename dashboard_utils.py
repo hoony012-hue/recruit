@@ -10,6 +10,7 @@ import pandas as pd
 POSITION_LEVEL_ORDER: list[str] = [
     "임원/C-Level",
     "팀장/리드",
+    "차장/부장",
     "수석/책임/시니어",
     "일반/미지정",
 ]

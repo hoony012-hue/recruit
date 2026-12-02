@@ -15,13 +15,15 @@ logger = logging.getLogger(__name__)
 POSITION_PRIORITY: dict[str, int] = {
     "임원/C-Level": 0,
     "팀장/리드": 1,
-    "수석/책임/시니어": 2,
-    "일반/미지정": 3,
+    "차장/부장": 2,
+    "수석/책임/시니어": 3,
+    "일반/미지정": 4,
 }
 
 POSITION_BADGE_STYLES: dict[str, tuple[str, str]] = {
     "임원/C-Level": ("#7C2D12", "#FFEDD5"),
     "팀장/리드": ("#1E3A8A", "#DBEAFE"),
+    "차장/부장": ("#065F46", "#D1FAE5"),
     "수석/책임/시니어": ("#5B21B6", "#EDE9FE"),
     "일반/미지정": ("#334155", "#F1F5F9"),
 }
@@ -320,7 +322,7 @@ def notify_daily_summary(
 
     target_positions: list[str] = list(
         notif_cfg.get("target_positions")
-        or ["임원/C-Level", "팀장/리드", "수석/책임/시니어"]
+        or ["임원/C-Level", "팀장/리드", "차장/부장", "수석/책임/시니어"]
     )
     must_include_keywords: list[str] = list(notif_cfg.get("must_include_keywords") or [])
     output_html = bool(notif_cfg.get("output_html_report", True))
