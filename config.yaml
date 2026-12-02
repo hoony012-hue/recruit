@@ -1,0 +1,83 @@
+# 경력직 채용공고 수집 및 검색 시스템 설정 파일 (3단계 - 자동 수집/모니터링/리포트)
+
+# 활성화할 채용 플랫폼 목록 (지원: "원티드", "사람인", "잡코리아", "인크루트", "링크드인")
+active_sites:
+  - "원티드"
+  - "사람인"
+  - "잡코리아"
+  - "인크루트"
+  - "링크드인"
+
+# 1단계 호환용 기본 단일 사이트 설정 (active_sites가 비어있을 때만 참조)
+target_site: "사람인"
+
+search_keywords:
+  - "바이오"
+  - "스마트팜"
+  - "R&D 전략"
+
+exclude_keywords:
+  - "인턴"
+  - "신입"
+  - "아르바이트"
+  - "계약직"
+
+min_career_years: 5
+
+position_rules:
+  "임원/C-Level":
+    - "임원"
+    - "상무"
+    - "전무"
+    - "부사장"
+    - "C-Level"
+    - "CTO"
+    - "CSO"
+    - "VP"
+    - "본부장"
+  "팀장/리드":
+    - "팀장"
+    - "파트장"
+    - "그룹장"
+    - "센터장"
+    - "Lead"
+    - "Head"
+    - "Manager"
+  "수석/책임/시니어":
+    - "수석"
+    - "책임"
+    - "차장"
+    - "부장"
+    - "Senior"
+    - "Principal"
+
+crawl_options:
+  max_pages_per_keyword: 10     # 키워드당 최대 수집 페이지 (신규 공고 없을 시 조기 중단)
+  stop_when_no_new_jobs: true   # 페이지 내 신규 URL이 0건이면 다음 페이지 수집 자동 중단
+  fetch_details: true           # 신규 공고에 한해 상세 본문(주요업무/자격요건 등) 수집
+  max_detail_chars: 2500        # 본문 최대 저장 길이
+  delay_min: 2.0                # 목록 페이지 요청 간 최소 랜덤 딜레이 (초)
+  delay_max: 4.0                # 목록 페이지 요청 간 최대 랜덤 딜레이 (초)
+  detail_delay_min: 0.8         # 상세 페이지 요청 간 최소 랜덤 딜레이 (초)
+  detail_delay_max: 1.8         # 상세 페이지 요청 간 최대 랜덤 딜레이 (초)
+  page_size: 20                 # 페이지당 공고 수
+  timeout: 15                   # HTTP 요청 타임아웃 (초)
+  max_retries: 3                # 요청 실패 시 최대 재시도 횟수
+
+notification:
+  enabled: true
+  target_positions:
+    - "임원/C-Level"
+    - "팀장/리드"
+    - "수석/책임/시니어"
+  must_include_keywords: []     # 비어있으면 전체 검색 키워드 대상, 입력 시 해당 키워드 포함 공고만 우선 추출
+  output_html_report: true      # 수집 완료 시 reports/daily_report_YYYYMMDD.html 자동 생성
+  report_dir: "reports"
+  email_alert:
+    enabled: false              # true 설정 및 SMTP 정보 입력 시 신규 핵심 공고 1건 이상일 때만 메일 발송
+    smtp_host: "smtp.gmail.com"
+    smtp_port: 587
+    use_tls: true
+    sender_email: ""            # 미입력 시 환경변수 SMTP_SENDER_EMAIL 참조
+    app_password: ""            # 보안상 환경변수 SMTP_APP_PASSWORD 사용 권장
+    recipient_email: ""         # 미입력 시 환경변수 SMTP_RECIPIENT_EMAIL 참조
