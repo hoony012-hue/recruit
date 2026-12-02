@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Any, Optional
 
 import pandas as pd
 
@@ -23,10 +24,41 @@ APPLICATION_STATUS_OPTIONS: list[str] = [
 ]
 
 SORT_OPTIONS: list[str] = [
+    "매칭 점수 높은순",
     "수집일 최신순",
     "마감일 임박순",
     "요구 경력 높은순",
 ]
+
+
+def parse_all_sources(row: Any) -> list[str]:
+    """공고 행에서 통합 플랫폼 목록(all_sources)을 리스트로 파싱."""
+    raw = str(row.get("all_sources") or "").strip() if hasattr(row, "get") else ""
+    sources = [part.strip() for part in raw.split(",") if part.strip()]
+    primary = str(row.get("source") or "").strip() if hasattr(row, "get") else ""
+    if primary and primary not in sources:
+        sources.insert(0, primary)
+    return sources or ["미지정"]
+
+
+def parse_all_urls(row: Any) -> dict[str, str]:
+    """공고 행에서 플랫폼별 URL 매핑(all_urls JSON)을 딕셔너리로 파싱."""
+    result: dict[str, str] = {}
+    raw = str(row.get("all_urls") or "").strip() if hasattr(row, "get") else ""
+    if raw and raw != "{}":
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if k and v:
+                        result[str(k).strip()] = str(v).strip()
+        except ValueError:
+            pass
+    primary_src = str(row.get("source") or "원본").strip() if hasattr(row, "get") else "원본"
+    primary_url = str(row.get("url") or "").strip() if hasattr(row, "get") else ""
+    if primary_url and primary_src not in result:
+        result[primary_src] = primary_url
+    return result
 
 
 def tokenize_keywords(raw: str) -> list[str]:
@@ -51,7 +83,6 @@ def is_deadline_expired(deadline: str, ref_date: Optional[datetime] = None) -> b
     if not text:
         return False
 
-    # 오늘/내일/시각 마감, 상시채용, 채용시, 게시일/등록일, D-N은 진행 중으로 간주
     if (
         "오늘마감" in text
         or "내일마감" in text
@@ -64,11 +95,9 @@ def is_deadline_expired(deadline: str, ref_date: Optional[datetime] = None) -> b
     ):
         return False
 
-    # 명시적 마감 종료 표현
     if text in ("마감", "마감됨", "채용마감", "접수마감", "종료"):
         return True
 
-    # YYYY-MM-DD / YYYY.MM.DD / YYYY/MM/DD
     ymd_match = re.search(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})", text)
     if ymd_match:
         try:
@@ -81,7 +110,6 @@ def is_deadline_expired(deadline: str, ref_date: Optional[datetime] = None) -> b
         except ValueError:
             return False
 
-    # ~ MM/DD(요일) 또는 ~MM.DD (요일) 형태 (연도 경계 보정 포함)
     md_match = re.search(r"(\d{1,2})\s*[./]\s*(\d{1,2})", text)
     if md_match:
         month, day = int(md_match.group(1)), int(md_match.group(2))
@@ -101,10 +129,7 @@ def is_deadline_expired(deadline: str, ref_date: Optional[datetime] = None) -> b
 
 
 def parse_deadline_sort_key(deadline: str, ref_date: Optional[datetime] = None) -> int:
-    """마감일 문자열을 정렬용 정수(남은 일수 근사값, 임박할수록 작음)로 변환.
-
-    이미 마감된 공고는 10000 이상으로 뒤로 보냅니다.
-    """
+    """마감일 문자열을 정렬용 정수(남은 일수 근사값, 임박할수록 작음)로 변환."""
     now = ref_date or datetime.now()
     today = now.date()
     text = (deadline or "").strip()
@@ -171,11 +196,12 @@ def filter_and_sort_jobs(
     include_null_career: bool = True,
     selected_sources: Optional[list[str]] = None,
     selected_statuses: Optional[list[str]] = None,
+    min_match_score: int = 0,
     bookmarked_only: bool = False,
     recent_7_days_only: bool = False,
     exclude_expired: bool = True,
     show_hidden: bool = False,
-    sort_by: str = "수집일 최신순",
+    sort_by: str = "매칭 점수 높은순",
     ref_date: Optional[datetime] = None,
 ) -> pd.DataFrame:
     """대시보드 사이드바 필터와 정렬 옵션을 DataFrame에 적용."""
@@ -184,13 +210,15 @@ def filter_and_sort_jobs(
 
     filtered = df.copy()
 
-    # 누락 컬럼 방어 보정
     if "is_hidden" not in filtered.columns:
         filtered["is_hidden"] = 0
     if "status" not in filtered.columns:
         filtered["status"] = "미지원"
+    if "match_score" not in filtered.columns:
+        filtered["match_score"] = 0
+    if "all_sources" not in filtered.columns:
+        filtered["all_sources"] = filtered["source"].fillna("")
 
-    # 마감 여부 계산 컬럼
     filtered["_is_expired"] = filtered["deadline"].fillna("").map(
         lambda d: is_deadline_expired(str(d), ref_date=ref_date)
     )
@@ -202,6 +230,11 @@ def filter_and_sort_jobs(
     # 0-1) 마감 공고 제외 필터 (기본: 제외)
     if exclude_expired and not filtered.empty:
         filtered = filtered[~filtered["_is_expired"]]
+
+    # 0-2) 최소 매칭 점수 필터
+    if min_match_score > 0 and not filtered.empty:
+        score_vals = pd.to_numeric(filtered["match_score"], errors="coerce").fillna(0)
+        filtered = filtered[score_vals >= min_match_score]
 
     # 1) 키워드 검색 (제목, 기업명, 본문, 매칭 키워드 대상)
     include_tokens = tokenize_keywords(search_query)
@@ -226,7 +259,7 @@ def filter_and_sort_jobs(
                 mask = mask & search_corpus.str.contains(re.escape(tok), regex=True)
         filtered = filtered[mask]
 
-    # 2) 제외 키워드 필터 (제목/기업명/본문 기준 실시간 제외)
+    # 2) 제외 키워드 필터
     exclude_tokens = tokenize_keywords(exclude_query)
     if exclude_tokens and not filtered.empty:
         excl_corpus = (
@@ -245,7 +278,7 @@ def filter_and_sort_jobs(
     if selected_positions is not None and not filtered.empty:
         filtered = filtered[filtered["position_level"].isin(selected_positions)]
 
-    # 4) 최소 요구 경력 범위 필터 (상한 20은 '20년 이상'으로 해석)
+    # 4) 최소 요구 경력 범위 필터
     if not filtered.empty:
         min_yr, max_yr = career_range
         career_vals = pd.to_numeric(filtered["career_min"], errors="coerce")
@@ -261,9 +294,17 @@ def filter_and_sort_jobs(
         else:
             filtered = filtered[in_range & (~is_null)]
 
-    # 5) 플랫폼 필터
+    # 5) 플랫폼 필터 (병합된 all_sources 중 하나라도 선택된 플랫폼에 포함되면 노출)
     if selected_sources is not None and not filtered.empty:
-        filtered = filtered[filtered["source"].isin(selected_sources)]
+        selected_set = set(selected_sources)
+        if not selected_set:
+            filtered = filtered.iloc[0:0]
+        else:
+            src_mask = filtered.apply(
+                lambda r: bool(set(parse_all_sources(r)) & selected_set),
+                axis=1,
+            )
+            filtered = filtered[src_mask]
 
     # 6) 지원 진행 상태 필터
     if selected_statuses is not None and not filtered.empty:
@@ -282,8 +323,13 @@ def filter_and_sort_jobs(
     if filtered.empty:
         return filtered.drop(columns=["_is_expired"], errors="ignore")
 
-    # 9) 정렬
-    if sort_by == "마감일 임박순":
+    # 9) 정렬 (기본: 매칭 점수 높은순 → 최신 수집순)
+    if sort_by == "매칭 점수 높은순":
+        filtered = filtered.assign(
+            _score_rank=pd.to_numeric(filtered["match_score"], errors="coerce").fillna(0)
+        ).sort_values(by=["_score_rank", "collected_at", "id"], ascending=[False, False, False])
+        filtered = filtered.drop(columns=["_score_rank"])
+    elif sort_by == "마감일 임박순":
         filtered = filtered.assign(
             _deadline_rank=filtered["deadline"].fillna("").map(
                 lambda d: parse_deadline_sort_key(str(d), ref_date=ref_date)
@@ -302,9 +348,11 @@ def filter_and_sort_jobs(
 
 
 def prepare_export_df(df: pd.DataFrame) -> pd.DataFrame:
-    """엑셀/CSV 다운로드용 깔끔한 한글 컬럼 DataFrame 생성."""
+    """엑셀/CSV 다운로드용 한글 컬럼 DataFrame 생성."""
     export_cols = [
-        ("source", "플랫폼"),
+        ("match_score", "매칭 점수"),
+        ("score_details", "점수 근거"),
+        ("all_sources", "통합 플랫폼"),
         ("company", "기업명"),
         ("title", "공고 제목"),
         ("career_text", "원본 경력"),
@@ -317,7 +365,8 @@ def prepare_export_df(df: pd.DataFrame) -> pd.DataFrame:
         ("status", "지원 상태"),
         ("memo", "개인 메모"),
         ("is_hidden", "숨김 여부"),
-        ("url", "공고 링크"),
+        ("url", "대표 공고 링크"),
+        ("all_urls", "플랫폼별 전체 링크(JSON)"),
         ("collected_at", "수집 일시"),
         ("description", "상세 본문"),
     ]
@@ -339,9 +388,9 @@ def to_excel_bytes(df: pd.DataFrame) -> bytes:
         export_df.to_excel(writer, index=False, sheet_name="채용공고")
         ws = writer.sheets["채용공고"]
         col_widths = {
-            "A": 10, "B": 22, "C": 44, "D": 15, "E": 13, "F": 16,
-            "G": 16, "H": 18, "I": 14, "J": 10, "K": 12, "L": 28,
-            "M": 10, "N": 42, "O": 20, "P": 60,
+            "A": 10, "B": 36, "C": 18, "D": 22, "E": 44, "F": 15,
+            "G": 12, "H": 15, "I": 16, "J": 16, "K": 14, "L": 10,
+            "M": 12, "N": 26, "O": 10, "P": 40, "Q": 48, "R": 20, "S": 60,
         }
         for col_letter, width in col_widths.items():
             ws.column_dimensions[col_letter].width = width

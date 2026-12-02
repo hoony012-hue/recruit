@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from datetime import datetime
@@ -17,7 +18,7 @@ APPLICATION_STATUSES: tuple[str, ...] = (
 
 
 class JobDatabase:
-    """SQLite(`data/jobs.db`) 기반 채용공고 저장, 안전 마이그레이션, 실행 이력 및 사용자 관리 모듈."""
+    """SQLite(`data/jobs.db`) 기반 채용공고 저장, 안전 마이그레이션, 교차 중복 병합 및 점수 관리 모듈."""
 
     MIGRATION_COLUMNS: dict[str, str] = {
         "description": "TEXT DEFAULT ''",
@@ -25,12 +26,18 @@ class JobDatabase:
         "memo": "TEXT DEFAULT ''",
         "is_hidden": "INTEGER DEFAULT 0",
         "status": "TEXT DEFAULT '미지원'",
+        "dedup_key": "TEXT DEFAULT ''",
+        "all_sources": "TEXT DEFAULT ''",
+        "all_urls": "TEXT DEFAULT '{}'",
+        "match_score": "INTEGER DEFAULT 0",
+        "score_details": "TEXT DEFAULT ''",
     }
 
     JOB_SELECT_COLUMNS: str = (
         "id, url, source, company, title, career_text, career_min, "
         "position_level, matched_keyword, location, deadline, "
-        "collected_at, description, is_bookmarked, memo, is_hidden, status"
+        "collected_at, description, is_bookmarked, memo, is_hidden, status, "
+        "dedup_key, all_sources, all_urls, match_score, score_details"
     )
 
     def __init__(self, db_path: str | Path = "data/jobs.db") -> None:
@@ -65,7 +72,12 @@ class JobDatabase:
                     is_bookmarked INTEGER DEFAULT 0,
                     memo TEXT DEFAULT '',
                     is_hidden INTEGER DEFAULT 0,
-                    status TEXT DEFAULT '미지원'
+                    status TEXT DEFAULT '미지원',
+                    dedup_key TEXT DEFAULT '',
+                    all_sources TEXT DEFAULT '',
+                    all_urls TEXT DEFAULT '{}',
+                    match_score INTEGER DEFAULT 0,
+                    score_details TEXT DEFAULT ''
                 )
                 """
             )
@@ -86,8 +98,29 @@ class JobDatabase:
             conn.execute("UPDATE jobs SET memo = '' WHERE memo IS NULL")
             conn.execute("UPDATE jobs SET is_hidden = 0 WHERE is_hidden IS NULL")
             conn.execute("UPDATE jobs SET status = '미지원' WHERE status IS NULL OR TRIM(status) = ''")
+            conn.execute("UPDATE jobs SET dedup_key = '' WHERE dedup_key IS NULL")
+            conn.execute("UPDATE jobs SET match_score = 0 WHERE match_score IS NULL")
+            conn.execute("UPDATE jobs SET score_details = '' WHERE score_details IS NULL")
 
-            # 수집 실행 이력 테이블 (3단계)
+            # 기존 레코드의 all_sources / all_urls 초기 백필
+            backfill_rows = conn.execute(
+                "SELECT id, source, url, all_sources, all_urls FROM jobs "
+                "WHERE all_sources IS NULL OR TRIM(all_sources) = '' "
+                "   OR all_urls IS NULL OR TRIM(all_urls) = '' OR TRIM(all_urls) = '{}'"
+            ).fetchall()
+            for row in backfill_rows:
+                src = (row["source"] or "미지정").strip()
+                url = (row["url"] or "").strip()
+                all_sources = (row["all_sources"] or "").strip() or src
+                all_urls_raw = (row["all_urls"] or "").strip()
+                if not all_urls_raw or all_urls_raw == "{}":
+                    all_urls_raw = json.dumps({src: url}, ensure_ascii=False) if url else "{}"
+                conn.execute(
+                    "UPDATE jobs SET all_sources = ?, all_urls = ? WHERE id = ?",
+                    (all_sources, all_urls_raw, row["id"]),
+                )
+
+            # 수집 실행 이력 테이블
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS crawl_logs (
@@ -108,6 +141,8 @@ class JobDatabase:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_hidden ON jobs(is_hidden)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_collected_at ON jobs(collected_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_dedup_key ON jobs(dedup_key)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_match_score ON jobs(match_score)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_crawl_logs_run_at ON crawl_logs(run_at)")
             conn.commit()
 
@@ -115,20 +150,32 @@ class JobDatabase:
     # URL 중복 조회 및 Upsert
     # ------------------------------------------------------------------
     def exists_by_url(self, url: str) -> bool:
-        """URL 기준 중복 여부 확인."""
-        with self._connect() as conn:
-            row = conn.execute("SELECT 1 FROM jobs WHERE url = ? LIMIT 1", (url,)).fetchone()
-            return row is not None
+        """URL 기준 중복 여부 확인 (all_urls에 병합된 URL도 포함)."""
+        return url in self.get_existing_urls()
 
     def get_existing_urls(self) -> set[str]:
-        """DB에 이미 저장된 모든 공고 URL 집합 반환."""
+        """DB에 이미 저장된 모든 공고 URL 집합 반환 (병합된 all_urls 포함)."""
+        urls: set[str] = set()
         with self._connect() as conn:
-            rows = conn.execute("SELECT url FROM jobs").fetchall()
-            return {row["url"] for row in rows}
+            rows = conn.execute("SELECT url, all_urls FROM jobs").fetchall()
+            for row in rows:
+                if row["url"]:
+                    urls.add(row["url"])
+                raw_map = row["all_urls"] or ""
+                if raw_map and raw_map != "{}":
+                    try:
+                        parsed = json.loads(raw_map)
+                        if isinstance(parsed, dict):
+                            for u in parsed.values():
+                                if u:
+                                    urls.add(str(u))
+                    except ValueError:
+                        pass
+        return urls
 
     @staticmethod
-    def _merge_keywords(existing: Optional[str], incoming: Optional[str]) -> str:
-        """동일 공고가 여러 키워드에서 검색된 경우 matched_keyword를 중복 없이 병합."""
+    def _merge_csv_tokens(existing: Optional[str], incoming: Optional[str]) -> str:
+        """쉼표 구분 문자열(matched_keyword, all_sources 등)을 순서 유지 중복 제거 병합."""
         tokens: list[str] = []
         for raw in (existing or "", incoming or ""):
             for part in raw.split(","):
@@ -136,6 +183,28 @@ class JobDatabase:
                 if cleaned and cleaned not in tokens:
                     tokens.append(cleaned)
         return ", ".join(tokens)
+
+    @staticmethod
+    def _merge_url_maps(
+        existing_json: Optional[str],
+        source: str,
+        url: str,
+        incoming_json: Optional[str] = None,
+    ) -> str:
+        merged: dict[str, str] = {}
+        for raw in (existing_json, incoming_json):
+            if raw:
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        for k, v in parsed.items():
+                            if k and v:
+                                merged[str(k)] = str(v)
+                except ValueError:
+                    pass
+        if source and url and source not in merged:
+            merged[source] = url
+        return json.dumps(merged, ensure_ascii=False)
 
     def upsert_job(self, job: dict[str, Any]) -> str:
         """단일 공고를 URL 기준으로 중복 체크 후 INSERT 또는 UPDATE 수행."""
@@ -165,24 +234,31 @@ class JobDatabase:
         }
 
     def _upsert_single(self, conn: sqlite3.Connection, job: dict[str, Any]) -> str:
+        src = (job.get("source") or "미지정").strip()
+        url = (job.get("url") or "").strip()
+
         existing = conn.execute(
-            "SELECT id, matched_keyword, description, career_min, position_level, location, deadline "
+            "SELECT id, matched_keyword, description, career_min, position_level, "
+            "location, deadline, all_sources, all_urls, dedup_key "
             "FROM jobs WHERE url = ?",
-            (job["url"],),
+            (url,),
         ).fetchone()
 
         if existing is None:
+            all_sources = (job.get("all_sources") or "").strip() or src
+            all_urls = self._merge_url_maps(None, src, url, job.get("all_urls"))
             conn.execute(
                 """
                 INSERT INTO jobs (
                     url, source, company, title, career_text, career_min,
                     position_level, matched_keyword, location, deadline,
-                    collected_at, description, is_bookmarked, memo, is_hidden, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', 0, '미지원')
+                    collected_at, description, is_bookmarked, memo, is_hidden, status,
+                    dedup_key, all_sources, all_urls, match_score, score_details
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', 0, '미지원', ?, ?, ?, ?, ?)
                 """,
                 (
-                    job["url"],
-                    job.get("source", ""),
+                    url,
+                    src,
                     job.get("company", ""),
                     job.get("title", ""),
                     job.get("career_text", ""),
@@ -193,14 +269,22 @@ class JobDatabase:
                     job.get("deadline", ""),
                     job.get("collected_at", ""),
                     job.get("description", ""),
+                    job.get("dedup_key", ""),
+                    all_sources,
+                    all_urls,
+                    int(job.get("match_score") or 0),
+                    job.get("score_details", ""),
                 ),
             )
             return "inserted"
 
-        # 기존 레코드 갱신 시 사용자 데이터(is_bookmarked, memo, is_hidden, status)와 기존 본문 보존
-        merged_keyword = self._merge_keywords(existing["matched_keyword"], job.get("matched_keyword"))
+        merged_keyword = self._merge_csv_tokens(existing["matched_keyword"], job.get("matched_keyword"))
+        merged_sources = self._merge_csv_tokens(existing["all_sources"], job.get("all_sources") or src)
+        merged_urls = self._merge_url_maps(existing["all_urls"], src, url, job.get("all_urls"))
+
         incoming_desc = (job.get("description") or "").strip()
-        final_desc = incoming_desc if incoming_desc else (existing["description"] or "")
+        existing_desc = (existing["description"] or "").strip()
+        final_desc = incoming_desc if len(incoming_desc) > len(existing_desc) else existing_desc
 
         incoming_career = job.get("career_min")
         final_career = incoming_career if incoming_career is not None else existing["career_min"]
@@ -218,6 +302,8 @@ class JobDatabase:
         incoming_deadline = (job.get("deadline") or "").strip()
         final_deadline = incoming_deadline if incoming_deadline else (existing["deadline"] or "")
 
+        final_dedup_key = (job.get("dedup_key") or "").strip() or (existing["dedup_key"] or "")
+
         conn.execute(
             """
             UPDATE jobs
@@ -231,11 +317,14 @@ class JobDatabase:
                    location = ?,
                    deadline = ?,
                    collected_at = ?,
-                   description = ?
+                   description = ?,
+                   dedup_key = ?,
+                   all_sources = ?,
+                   all_urls = ?
              WHERE url = ?
             """,
             (
-                job.get("source", ""),
+                src,
                 job.get("company", ""),
                 job.get("title", ""),
                 job.get("career_text", ""),
@@ -246,10 +335,79 @@ class JobDatabase:
                 final_deadline,
                 job.get("collected_at", ""),
                 final_desc,
-                job["url"],
+                final_dedup_key,
+                merged_sources,
+                merged_urls,
+                url,
             ),
         )
         return "updated"
+
+    # ------------------------------------------------------------------
+    # 교차 중복 병합 및 매칭 점수 일괄 업데이트
+    # ------------------------------------------------------------------
+    def apply_dedup_updates(
+        self,
+        *,
+        updates: list[dict[str, Any]],
+        delete_ids: list[int],
+    ) -> None:
+        """교차 중복 병합 결과를 단일 트랜잭션으로 안전 반영."""
+        with self._connect() as conn:
+            for item in updates:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                       SET career_text = ?,
+                           career_min = ?,
+                           position_level = ?,
+                           matched_keyword = ?,
+                           location = ?,
+                           deadline = ?,
+                           collected_at = ?,
+                           description = ?,
+                           is_bookmarked = ?,
+                           memo = ?,
+                           is_hidden = ?,
+                           status = ?,
+                           dedup_key = ?,
+                           all_sources = ?,
+                           all_urls = ?
+                     WHERE id = ?
+                    """,
+                    (
+                        item.get("career_text", ""),
+                        item.get("career_min"),
+                        item.get("position_level", "일반/미지정"),
+                        item.get("matched_keyword", ""),
+                        item.get("location", ""),
+                        item.get("deadline", ""),
+                        item.get("collected_at", ""),
+                        item.get("description", ""),
+                        int(item.get("is_bookmarked") or 0),
+                        item.get("memo", ""),
+                        int(item.get("is_hidden") or 0),
+                        item.get("status", "미지원"),
+                        item.get("dedup_key", ""),
+                        item.get("all_sources", ""),
+                        item.get("all_urls", "{}"),
+                        int(item["id"]),
+                    ),
+                )
+            if delete_ids:
+                placeholders = ",".join("?" for _ in delete_ids)
+                conn.execute(f"DELETE FROM jobs WHERE id IN ({placeholders})", delete_ids)
+            conn.commit()
+
+    def update_scores_bulk(self, score_rows: list[tuple[int, str, int]]) -> int:
+        """(match_score, score_details, job_id) 튜플 리스트로 점수 일괄 갱신."""
+        with self._connect() as conn:
+            conn.executemany(
+                "UPDATE jobs SET match_score = ?, score_details = ? WHERE id = ?",
+                score_rows,
+            )
+            conn.commit()
+        return len(score_rows)
 
     # ------------------------------------------------------------------
     # 사용자 관리 컬럼 업데이트 (즐겨찾기, 메모, 숨김, 지원 상태)
@@ -271,7 +429,6 @@ class JobDatabase:
             conn.commit()
 
     def set_hidden(self, job_id: int, is_hidden: bool) -> None:
-        """공고 숨김 / 숨김 해제 처리."""
         with self._connect() as conn:
             conn.execute(
                 "UPDATE jobs SET is_hidden = ? WHERE id = ?",
@@ -280,7 +437,6 @@ class JobDatabase:
             conn.commit()
 
     def update_application_status(self, job_id: int, status: str) -> None:
-        """공고 진행 상태('미지원', '서류검토중', '면접진행', '보류/탈락') 업데이트."""
         normalized = status if status in APPLICATION_STATUSES else "미지원"
         with self._connect() as conn:
             conn.execute(
@@ -297,7 +453,6 @@ class JobDatabase:
         status: Optional[str] = None,
         is_hidden: Optional[bool] = None,
     ) -> None:
-        """즐겨찾기, 메모, 지원 상태, 숨김 여부를 한 번에 저장."""
         with self._connect() as conn:
             if status is not None and is_hidden is not None:
                 norm_status = status if status in APPLICATION_STATUSES else "미지원"
@@ -335,7 +490,6 @@ class JobDatabase:
         error_message: str = "",
         run_at: Optional[str] = None,
     ) -> int:
-        """수집 실행 결과를 crawl_logs 테이블에 기록하고 log id 반환."""
         timestamp = run_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         normalized_status = status.upper() if status.upper() in ("SUCCESS", "PARTIAL", "FAILED") else "FAILED"
         with self._connect() as conn:
@@ -356,7 +510,6 @@ class JobDatabase:
             return int(cursor.lastrowid or 0)
 
     def get_recent_crawl_logs(self, limit: int = 10) -> list[dict[str, Any]]:
-        """최근 N회의 수집 실행 이력 조회."""
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -373,19 +526,18 @@ class JobDatabase:
     # 공고 조회 및 통계
     # ------------------------------------------------------------------
     def get_all_jobs(self) -> list[dict[str, Any]]:
-        """대시보드 표시 및 필터링용 전체 공고 목록 조회."""
+        """대시보드 표시 및 필터링용 전체 공고 목록 조회 (매칭 점수 높은순 → 최신순)."""
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
                 SELECT {self.JOB_SELECT_COLUMNS}
                   FROM jobs
-                 ORDER BY collected_at DESC, id DESC
+                 ORDER BY COALESCE(match_score, 0) DESC, collected_at DESC, id DESC
                 """
             ).fetchall()
             return [dict(row) for row in rows]
 
     def get_jobs_collected_on(self, date_prefix: Optional[str] = None) -> list[dict[str, Any]]:
-        """특정 날짜(기본: 오늘 YYYY-MM-DD)에 수집된 비숨김 공고 목록 조회."""
         prefix = date_prefix or datetime.now().strftime("%Y-%m-%d")
         with self._connect() as conn:
             rows = conn.execute(
@@ -394,14 +546,13 @@ class JobDatabase:
                   FROM jobs
                  WHERE collected_at LIKE ?
                    AND COALESCE(is_hidden, 0) = 0
-                 ORDER BY collected_at DESC, id DESC
+                 ORDER BY COALESCE(match_score, 0) DESC, collected_at DESC, id DESC
                 """,
                 (f"{prefix}%",),
             ).fetchall()
             return [dict(row) for row in rows]
 
     def get_job_by_id(self, job_id: int) -> Optional[dict[str, Any]]:
-        """단일 공고 상세 조회."""
         with self._connect() as conn:
             row = conn.execute(
                 f"SELECT {self.JOB_SELECT_COLUMNS} FROM jobs WHERE id = ?",
@@ -414,13 +565,18 @@ class JobDatabase:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM jobs").fetchone()
             return int(row["cnt"]) if row else 0
 
-    def get_top_jobs(self, limit: int = 5) -> list[dict[str, Any]]:
+    def get_top_jobs(self, limit: int = 5, order_by_score: bool = False) -> list[dict[str, Any]]:
+        order_clause = (
+            "COALESCE(match_score, 0) DESC, collected_at DESC, id DESC"
+            if order_by_score
+            else "collected_at DESC, id DESC"
+        )
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
                 SELECT {self.JOB_SELECT_COLUMNS}
                   FROM jobs
-                 ORDER BY collected_at DESC, id DESC
+                 ORDER BY {order_clause}
                  LIMIT ?
                 """,
                 (limit,),
@@ -428,7 +584,6 @@ class JobDatabase:
             return [dict(row) for row in rows]
 
     def get_summary_stats(self, min_career_years: Optional[int] = None) -> dict[str, Any]:
-        """플랫폼별/직급별 분포, 오늘 수집 건수, 즐겨찾기, 숨김 건수 등 요약 통계 반환."""
         today_prefix = datetime.now().strftime("%Y-%m-%d")
         with self._connect() as conn:
             total = int(conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0])
@@ -452,16 +607,18 @@ class JobDatabase:
             career_parsed_count = int(
                 conn.execute("SELECT COUNT(*) FROM jobs WHERE career_min IS NOT NULL").fetchone()[0]
             )
+            multi_platform_count = int(
+                conn.execute("SELECT COUNT(*) FROM jobs WHERE all_sources LIKE '%,%'").fetchone()[0]
+            )
 
-            source_rows = conn.execute(
-                """
-                SELECT COALESCE(source, '미지정') AS source, COUNT(*) AS cnt
-                  FROM jobs
-                 GROUP BY source
-                 ORDER BY cnt DESC
-                """
-            ).fetchall()
-            by_source = {row["source"]: int(row["cnt"]) for row in source_rows}
+            # 통합 플랫폼별 집계 (병합된 all_sources 기준 각 플랫폼 포함 건수)
+            all_src_rows = conn.execute("SELECT source, all_sources FROM jobs").fetchall()
+            by_source: dict[str, int] = {}
+            for r in all_src_rows:
+                raw_sources = (r["all_sources"] or r["source"] or "미지정").split(",")
+                for s in {tok.strip() for tok in raw_sources if tok.strip()}:
+                    by_source[s] = by_source.get(s, 0) + 1
+            by_source = dict(sorted(by_source.items(), key=lambda kv: kv[1], reverse=True))
 
             level_rows = conn.execute(
                 """
@@ -490,6 +647,7 @@ class JobDatabase:
             "bookmarked_count": bookmarked_count,
             "description_count": desc_count,
             "career_parsed_count": career_parsed_count,
+            "multi_platform_count": multi_platform_count,
             "min_career_match_count": min_career_match_count,
             "by_source": by_source,
             "by_position_level": by_level,

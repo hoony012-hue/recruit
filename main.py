@@ -12,7 +12,9 @@ import yaml
 from tabulate import tabulate
 
 from database import JobDatabase
+from deduplicator import build_dedup_key, deduplicate_database
 from notifier import notify_daily_summary
+from scorer import recalculate_all_scores
 from scrapers import create_scrapers
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -49,7 +51,7 @@ def truncate_text(text: str, max_len: int) -> str:
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="경력직 채용공고 다중 사이트 자동 수집 및 리포트 파이프라인 (3단계)"
+        description="경력직 채용공고 다중 사이트 수집·교차 중복 병합·매칭 점수화 파이프라인 (4단계)"
     )
     parser.add_argument(
         "--config",
@@ -61,7 +63,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--sites",
         nargs="+",
         default=None,
-        help="수집할 플랫폼 지정 (예: --sites 원티드 사람인 잡코리아)",
+        help="수집할 플랫폼 지정 (예: --sites 원티드 사람인 잡코리아 인크루트 링크드인 리멤버)",
     )
     parser.add_argument(
         "--keywords",
@@ -85,7 +87,21 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="수집 완료 후 일일 HTML 리포트/이메일 알림 생성 생략",
     )
+    parser.add_argument(
+        "--maintenance-only",
+        action="store_true",
+        help="신규 수집 없이 기존 DB의 교차 중복 병합 및 매칭 점수 일괄 재계산만 수행",
+    )
     return parser.parse_args(argv)
+
+
+def run_maintenance(config: dict[str, Any], db: JobDatabase) -> tuple[dict[str, Any], dict[str, Any]]:
+    """기존 DB 전체 교차 중복 병합 + 매칭 점수 일괄 재계산 실행."""
+    dedup_cfg = config.get("dedup_options") or {}
+    threshold = float(dedup_cfg.get("similarity_threshold", 0.85))
+    dedup_result = deduplicate_database(db, similarity_threshold=threshold)
+    score_result = recalculate_all_scores(db, config)
+    return dedup_result, score_result
 
 
 def run_pipeline(
@@ -96,6 +112,7 @@ def run_pipeline(
     max_pages_override: Optional[int] = None,
     no_details: bool = False,
     no_notify: bool = False,
+    maintenance_only: bool = False,
 ) -> dict[str, Any]:
     configure_console_encoding()
     logging.basicConfig(
@@ -108,9 +125,17 @@ def run_pipeline(
 
     run_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     db = JobDatabase(DB_PATH)
+    config = copy.deepcopy(load_config(config_path))
+
+    if maintenance_only:
+        print("=" * 78, flush=True)
+        print("기존 DB 교차 중복 병합 및 매칭 점수 일괄 재계산 실행", flush=True)
+        print("=" * 78, flush=True)
+        dedup_result, score_result = run_maintenance(config, db)
+        _print_dedup_and_score_summary(dedup_result, score_result)
+        return {"dedup": dedup_result, "score": score_result}
 
     try:
-        config = copy.deepcopy(load_config(config_path))
         crawl_opts = config.setdefault("crawl_options", {})
         if max_pages_override is not None:
             crawl_opts["max_pages_per_keyword"] = max_pages_override
@@ -140,16 +165,16 @@ def run_pipeline(
     existing_urls = db.get_existing_urls()
     initial_total = len(existing_urls)
 
-    print("=" * 76, flush=True)
-    print("경력직 채용공고 다중 사이트 수집 파이프라인 (3단계)", flush=True)
+    print("=" * 78, flush=True)
+    print("경력직 채용공고 다중 사이트 수집 파이프라인 (4단계)", flush=True)
     print(f"- 실행 일시          : {run_at}", flush=True)
     print(f"- 활성 플랫폼        : {', '.join(active_names)}", flush=True)
     print(f"- 검색 키워드        : {', '.join(keywords)}", flush=True)
     print(f"- 제외 키워드        : {', '.join(exclude_keywords)}", flush=True)
     print(f"- 키워드당 최대 페이지: {max_pages} (신규 공고 없으면 자동 중단)", flush=True)
     print(f"- 상세 본문 수집     : {'활성화 (신규 URL만)' if fetch_details else '비활성화'}", flush=True)
-    print(f"- 기존 누적 공고 수  : {initial_total}건", flush=True)
-    print("=" * 76, flush=True)
+    print(f"- 기존 누적 URL 수   : {initial_total}건", flush=True)
+    print("=" * 78, flush=True)
 
     total_fetched = 0
     total_excluded = 0
@@ -190,7 +215,13 @@ def run_pipeline(
                 if scraper.is_excluded(job.title):
                     excluded_for_kw += 1
                     continue
-                filtered_jobs.append(job.to_dict())
+                job_dict = job.to_dict()
+                job_dict["dedup_key"] = build_dedup_key(
+                    job_dict.get("company", ""),
+                    job_dict.get("title", ""),
+                    job_dict.get("url", ""),
+                )
+                filtered_jobs.append(job_dict)
 
             site_excluded += excluded_for_kw
             upsert_result = db.upsert_jobs(filtered_jobs)
@@ -219,6 +250,9 @@ def run_pipeline(
         total_inserted += site_inserted
         total_updated += site_updated
 
+    # 수집 완료 후 교차 중복 병합 및 매칭 점수 일괄 재계산 자동 실행
+    dedup_result, score_result = run_maintenance(config, db)
+
     # 실행 상태 판정 및 crawl_logs 기록
     if failed_tasks == 0 and success_tasks > 0:
         run_status = "SUCCESS"
@@ -237,18 +271,17 @@ def run_pipeline(
     )
 
     stats = db.get_summary_stats(min_career_years=min_career_years)
-    top_jobs = db.get_top_jobs(limit=5)
 
-    print("\n" + "=" * 76, flush=True)
+    print("\n" + "=" * 78, flush=True)
     print("수집 및 DB 저장 검증 요약", flush=True)
-    print("=" * 76, flush=True)
+    print("=" * 78, flush=True)
     print(f"- 실행 이력 기록           : crawl_logs #{log_id} ({run_status})", flush=True)
     print(f"- DB 파일 경로             : {DB_PATH}", flush=True)
     print(f"- 원시 수집 건수           : {total_fetched}건", flush=True)
     print(f"- 제외 키워드 필터링 건수  : {total_excluded}건", flush=True)
     print(f"- 신규 추가 건수           : {total_inserted}건", flush=True)
     print(f"- 중복 갱신 건수           : {total_updated}건", flush=True)
-    print(f"- DB 총 누적 공고 수       : {stats['total']}건 (숨김 {stats['hidden_count']}건)", flush=True)
+    print(f"- DB 총 누적 공고 수       : {stats['total']}건 (숨김 {stats['hidden_count']}건, 다중 플랫폼 {stats['multi_platform_count']}건)", flush=True)
     print(f"- 상세 본문 보유 공고      : {stats['description_count']}건", flush=True)
     print(f"- 최소 경력 연수 추출 성공 : {stats['career_parsed_count']}건", flush=True)
     print(f"- 경력 {min_career_years}년 이상 공고        : {stats['min_career_match_count']}건", flush=True)
@@ -266,27 +299,7 @@ def run_pipeline(
     for level, cnt in stats["by_position_level"].items():
         print(f"    * {level}: {cnt}건", flush=True)
 
-    print("\n" + "=" * 76, flush=True)
-    print("최근 저장 상위 5건 (data/jobs.db)", flush=True)
-    print("=" * 76, flush=True)
-    if top_jobs:
-        table_rows = [
-            [
-                idx,
-                job["source"] or "-",
-                truncate_text(job["company"] or "-", 16),
-                truncate_text(job["title"] or "-", 34),
-                f"{job['career_min']}년" if job["career_min"] is not None else "NULL",
-                job["position_level"] or "일반/미지정",
-                "있음" if (job.get("description") or "").strip() else "-",
-                job["deadline"] or "-",
-            ]
-            for idx, job in enumerate(top_jobs, start=1)
-        ]
-        headers = ["No", "플랫폼", "회사명", "공고명", "최소경력", "분류 직급", "본문", "마감일"]
-        print(tabulate(table_rows, headers=headers, tablefmt="github"), flush=True)
-    else:
-        print("저장된 공고가 없습니다.", flush=True)
+    _print_dedup_and_score_summary(dedup_result, score_result)
 
     summary = {
         "log_id": log_id,
@@ -298,6 +311,8 @@ def run_pipeline(
         "updated": total_updated,
         "total": stats["total"],
         "per_site": per_site_summary,
+        "dedup": dedup_result,
+        "score": score_result,
         "error_message": error_summary,
     }
 
@@ -315,6 +330,58 @@ def run_pipeline(
     return summary
 
 
+def _print_dedup_and_score_summary(
+    dedup_result: dict[str, Any],
+    score_result: dict[str, Any],
+) -> None:
+    print("\n" + "=" * 78, flush=True)
+    print("교차 중복 병합 및 매칭 점수화 요약", flush=True)
+    print("=" * 78, flush=True)
+    print(
+        f"- 교차 중복 병합 결과      : {dedup_result['before_count']}건 → {dedup_result['after_count']}건 "
+        f"(병합 그룹 {dedup_result['merged_groups']}개, 중복 제거 {dedup_result['removed_duplicates']}건)",
+        flush=True,
+    )
+    print(f"- 다중 플랫폼 동시 게재    : {dedup_result['multi_platform_count']}건", flush=True)
+    print(
+        f"- 매칭 점수 재계산         : {score_result['updated_count']}건 "
+        f"(평균 {score_result['avg_score']}점 / 최고 {score_result['max_score']}점)",
+        flush=True,
+    )
+
+    samples = dedup_result.get("merged_samples") or []
+    if samples:
+        print("- 병합된 중복 공고 예시    :", flush=True)
+        for sample in samples[:5]:
+            print(
+                f"    * [{sample['all_sources']}] {sample['company']} — {sample['title']} "
+                f"({sample['merged_count']}건 병합)",
+                flush=True,
+            )
+
+    top_jobs = score_result.get("top_jobs") or []
+    print("\n" + "=" * 78, flush=True)
+    print("상위 매칭 점수 공고 5건 (match_score DESC)", flush=True)
+    print("=" * 78, flush=True)
+    if top_jobs:
+        table_rows = [
+            [
+                idx,
+                f"{job.get('match_score', 0)}점",
+                truncate_text(job.get("all_sources") or job.get("source") or "-", 16),
+                truncate_text(job.get("company") or "-", 16),
+                truncate_text(job.get("title") or "-", 30),
+                job.get("position_level") or "일반/미지정",
+                truncate_text(job.get("score_details") or "-", 44),
+            ]
+            for idx, job in enumerate(top_jobs, start=1)
+        ]
+        headers = ["No", "점수", "통합 플랫폼", "회사명", "공고명", "직급", "점수 산출 근거"]
+        print(tabulate(table_rows, headers=headers, tablefmt="github"), flush=True)
+    else:
+        print("저장된 공고가 없습니다.", flush=True)
+
+
 def main() -> None:
     args = parse_args()
     run_pipeline(
@@ -324,6 +391,7 @@ def main() -> None:
         max_pages_override=args.max_pages,
         no_details=args.no_details,
         no_notify=args.no_notify,
+        maintenance_only=args.maintenance_only,
     )
 
 

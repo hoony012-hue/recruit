@@ -19,17 +19,19 @@ from dashboard_utils import (
     SORT_OPTIONS,
     filter_and_sort_jobs,
     is_deadline_expired,
+    parse_all_sources,
+    parse_all_urls,
     to_csv_bytes,
     to_excel_bytes,
 )
 from database import JobDatabase
 from notifier import notify_daily_summary
+from scorer import recalculate_all_scores
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.yaml"
 DB_PATH = BASE_DIR / "data" / "jobs.db"
 MAIN_SCRIPT = BASE_DIR / "main.py"
-REPORTS_DIR = BASE_DIR / "reports"
 
 st.set_page_config(
     page_title="경력직 채용공고 검색 대시보드",
@@ -65,7 +67,8 @@ def load_jobs_data(db_path_str: str) -> tuple[pd.DataFrame, dict[str, Any]]:
                 "id", "url", "source", "company", "title", "career_text",
                 "career_min", "position_level", "matched_keyword", "location",
                 "deadline", "collected_at", "description", "is_bookmarked",
-                "memo", "is_hidden", "status",
+                "memo", "is_hidden", "status", "dedup_key", "all_sources",
+                "all_urls", "match_score", "score_details",
             ]
         )
     return df, stats
@@ -139,7 +142,7 @@ def run_crawler_subprocess(
     db_before = JobDatabase(DB_PATH).get_total_count()
     log_lines: list[str] = []
 
-    with st.status("신규 채용공고를 수집하고 있습니다...", expanded=True) as status:
+    with st.status("신규 채용공고를 수집하고 중복 병합 및 점수화를 진행 중입니다...", expanded=True) as status:
         log_box = st.empty()
         process = subprocess.Popen(
             cmd,
@@ -169,7 +172,7 @@ def run_crawler_subprocess(
 
         if return_code == 0:
             status.update(
-                label=f"수집 완료 — 신규 공고 {new_count}건 추가 (총 {db_after}건)",
+                label=f"수집 완료 — 신규 공고 {new_count}건 추가 (병합 후 총 {db_after}건)",
                 state="complete",
                 expanded=False,
             )
@@ -181,6 +184,18 @@ def run_crawler_subprocess(
             )
 
     return return_code, full_log, new_count
+
+
+def format_score_label(score_val: Any) -> str:
+    try:
+        score = int(score_val or 0)
+    except (TypeError, ValueError):
+        score = 0
+    if score >= 60:
+        return f"🔥 {score}점"
+    if score >= 40:
+        return f"⭐ {score}점"
+    return f"{score}점"
 
 
 def format_career_display(row: pd.Series) -> str:
@@ -212,9 +227,10 @@ def list_report_files(report_dir: Path) -> list[Path]:
 
 
 def render_job_detail_panel(job_row: pd.Series, key_prefix: str = "detail") -> None:
-    """선택한 공고의 상세 정보, 마감/숨김 배지, 즐겨찾기, 진행상태, 메모 관리 패널."""
+    """선택한 공고의 상세 정보, 매칭 점수 근거, 통합 플랫폼 배지·다중 링크, 즐겨찾기·진행상태·메모 관리 패널."""
     job_id = int(job_row["id"])
-    source = str(job_row.get("source") or "미지정")
+    sources = parse_all_sources(job_row)
+    url_map = parse_all_urls(job_row)
     company = str(job_row.get("company") or "미기재")
     title = str(job_row.get("title") or "")
     position_level = str(job_row.get("position_level") or "일반/미지정")
@@ -224,8 +240,9 @@ def render_job_detail_panel(job_row: pd.Series, key_prefix: str = "detail") -> N
     expired = is_deadline_expired(deadline)
     matched_kw = str(job_row.get("matched_keyword") or "-")
     collected_at = str(job_row.get("collected_at") or "-")
-    url = str(job_row.get("url") or "")
     description = str(job_row.get("description") or "").strip()
+    match_score = int(job_row.get("match_score") or 0)
+    score_details = str(job_row.get("score_details") or "").strip()
     current_bookmarked = bool(int(job_row.get("is_bookmarked") or 0))
     current_memo = str(job_row.get("memo") or "")
     current_hidden = bool(int(job_row.get("is_hidden") or 0))
@@ -233,10 +250,17 @@ def render_job_detail_panel(job_row: pd.Series, key_prefix: str = "detail") -> N
     current_status = raw_status if raw_status in APPLICATION_STATUS_OPTIONS else "미지원"
 
     with st.container(border=True):
-        top_left, top_actions = st.columns([3.4, 1.4], vertical_alignment="center")
+        top_left, top_right = st.columns([4.0, 1.0], vertical_alignment="center")
         with top_left:
+            score_badge = (
+                f":orange-badge[🔥 {match_score}점]"
+                if match_score >= 60
+                else (f":blue-badge[⭐ {match_score}점]" if match_score >= 40 else f":gray-badge[{match_score}점]")
+            )
+            platform_badges = [f":blue-badge[{src}]" for src in sources]
             badges = [
-                f":blue-badge[{source}]",
+                score_badge,
+                *platform_badges,
                 f":violet-badge[{position_level}]",
                 f":green-badge[{current_status}]" if current_status != "미지원" else f":gray-badge[{current_status}]",
             ]
@@ -246,34 +270,36 @@ def render_job_detail_panel(job_row: pd.Series, key_prefix: str = "detail") -> N
                 badges.append(":orange-badge[숨김됨]")
             st.markdown(" ".join(badges) + f"  **{company}**")
             st.subheader(title)
+            if score_details:
+                st.caption(f"매칭 점수 근거: {score_details}")
 
-        with top_actions:
-            act_col1, act_col2 = st.columns(2)
-            with act_col1:
-                if url:
-                    st.link_button(
-                        "원본 공고",
-                        url,
-                        icon=":material/open_in_new:",
-                        type="primary",
-                        width="stretch",
-                    )
-            with act_col2:
-                hide_label = "복구" if current_hidden else "숨김"
-                hide_icon = ":material/visibility:" if current_hidden else ":material/visibility_off:"
-                if st.button(
-                    hide_label,
+        with top_right:
+            hide_label = "복구" if current_hidden else "숨김"
+            hide_icon = ":material/visibility:" if current_hidden else ":material/visibility_off:"
+            if st.button(
+                hide_label,
+                icon=hide_icon,
+                type="secondary",
+                width="stretch",
+                key=f"{key_prefix}_hide_btn_{job_id}",
+            ):
+                toggle_job_hidden(job_id, not current_hidden)
+                st.toast(
+                    "숨긴 공고를 복구했습니다." if current_hidden else "공고를 숨김 처리했습니다.",
                     icon=hide_icon,
-                    type="secondary",
-                    width="stretch",
-                    key=f"{key_prefix}_hide_btn_{job_id}",
-                ):
-                    toggle_job_hidden(job_id, not current_hidden)
-                    st.toast(
-                        "숨긴 공고를 복구했습니다." if current_hidden else "공고를 숨김 처리했습니다.",
-                        icon=hide_icon,
+                )
+                st.rerun()
+
+        # 플랫폼별 원본 바로가기 링크 버튼 (교차 병합된 다중 플랫폼 링크 모두 제공)
+        if url_map:
+            with st.container(horizontal=True):
+                for idx_u, (plat_name, plat_url) in enumerate(url_map.items()):
+                    st.link_button(
+                        f"{plat_name} 공고 바로가기",
+                        plat_url,
+                        icon=":material/open_in_new:",
+                        type="primary" if idx_u == 0 else "secondary",
                     )
-                    st.rerun()
 
         meta_cols = st.columns(4)
         meta_cols[0].caption(f"요구 경력: **{career_display}**")
@@ -325,7 +351,7 @@ def render_job_detail_panel(job_row: pd.Series, key_prefix: str = "detail") -> N
             with st.expander("상세 본문 (주요업무 · 자격요건 · 우대사항)", expanded=True):
                 st.text(description)
         else:
-            st.caption("상세 본문이 아직 수집되지 않은 공고입니다. 원본 공고 링크에서 상세 내용을 확인하세요.")
+            st.caption("상세 본문이 아직 수집되지 않은 공고입니다. 상단 원본 공고 링크에서 상세 내용을 확인하세요.")
 
 
 def render_monitoring_and_reports_view(config: dict[str, Any]) -> None:
@@ -451,14 +477,22 @@ def render_monitoring_and_reports_view(config: dict[str, Any]) -> None:
 config = load_yaml_config()
 jobs_df, stats = load_jobs_data(str(DB_PATH))
 
+db_sources: set[str] = set()
+if not jobs_df.empty:
+    for _, r in jobs_df.iterrows():
+        db_sources.update(parse_all_sources(r))
+
 available_sources = sorted(
-    set(jobs_df["source"].dropna().unique().tolist())
-    | set(config.get("active_sites") or ["원티드", "사람인", "잡코리아", "인크루트", "링크드인"])
+    db_sources
+    | set(config.get("active_sites") or ["원티드", "사람인", "잡코리아", "인크루트", "링크드인", "리멤버"])
 )
 available_positions = list(POSITION_LEVEL_ORDER)
 
+max_score_observed = int(pd.to_numeric(jobs_df["match_score"], errors="coerce").max()) if not jobs_df.empty else 100
+score_slider_max = max(100, int(math.ceil(max_score_observed / 10.0) * 10))
+
 # ---------------------------------------------------------------------------
-# 사이드바: 검색, 필터 및 크롤러 실행 컨트롤
+# 사이드바: 검색, 필터, 점수 재계산 및 크롤러 실행 컨트롤
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.title(":material/manage_search: 채용공고 필터")
@@ -482,6 +516,34 @@ with st.sidebar:
         help="입력한 단어 중 하나라도 포함된 공고를 실시간으로 제외합니다.",
         key="filter_exclude_query",
     )
+
+    st.divider()
+
+    min_match_score = int(
+        st.slider(
+            "최소 매칭 점수 (점)",
+            min_value=0,
+            max_value=score_slider_max,
+            value=0,
+            step=5,
+            help="config.yaml의 scoring_rules 기준으로 계산된 적합도 점수 하한선을 지정합니다.",
+            key="filter_min_match_score",
+        )
+    )
+    if st.button(
+        "가중치 기준 점수 재계산",
+        icon=":material/calculate:",
+        width="stretch",
+        key="btn_recalc_scores",
+    ):
+        fresh_cfg = load_yaml_config()
+        res = recalculate_all_scores(JobDatabase(DB_PATH), fresh_cfg)
+        refresh_data_cache()
+        st.toast(
+            f"전체 {res['updated_count']}건 점수 재계산 완료 (최고 {res['max_score']}점)",
+            icon=":material/check_circle:",
+        )
+        st.rerun()
 
     st.divider()
 
@@ -594,7 +656,7 @@ with st.sidebar:
 # 메인 영역: 헤더, 페이지 전환, 크롤러 실행 결과
 # ---------------------------------------------------------------------------
 st.title(":material/work: 경력직 채용공고 검색 및 관리 대시보드")
-st.caption("원티드 · 사람인 · 잡코리아 · 인크루트 · 링크드인 통합 수집, 자동 스케줄 모니터링, 일일 핵심 리포트 및 지원 현황 관리")
+st.caption("원티드 · 사람인 · 잡코리아 · 인크루트 · 링크드인 · 리멤버 교차 중복 병합 및 매칭 점수화 대시보드")
 
 active_section = st.segmented_control(
     "화면 선택",
@@ -604,7 +666,6 @@ active_section = st.segmented_control(
     key="main_section_selector",
 ) or "공고 검색 · 관리"
 
-# 클라우드 첫 접속(빈 DB) 시 원클릭 초기 수집 트리거 지원
 quick_start_clicked = False
 if int(stats.get("total", 0)) == 0 and not run_crawl_clicked:
     with st.container(border=True):
@@ -622,9 +683,7 @@ if int(stats.get("total", 0)) == 0 and not run_crawl_clicked:
             )
 
 if run_crawl_clicked or quick_start_clicked:
-    parsed_crawl_keywords = [
-        kw.strip() for kw in crawl_keywords_raw.split(",") if kw.strip()
-    ]
+    parsed_crawl_keywords = [kw.strip() for kw in crawl_keywords_raw.split(",") if kw.strip()]
     if not crawl_sites:
         st.warning("수집 대상 플랫폼을 최소 1개 이상 선택해 주세요.", title="플랫폼 미선택")
     else:
@@ -637,7 +696,7 @@ if run_crawl_clicked or quick_start_clicked:
         st.session_state["last_crawl_log"] = full_log
         if rc == 0:
             st.session_state["last_crawl_summary"] = (
-                f"수집 완료 ({datetime.now().strftime('%H:%M:%S')}): 신규 공고 {added_cnt}건이 DB에 추가되었습니다."
+                f"수집 완료 ({datetime.now().strftime('%H:%M:%S')}): 신규 공고 {added_cnt}건이 추가되고 중복 병합·점수화가 반영되었습니다."
             )
             refresh_data_cache()
             jobs_df, stats = load_jobs_data(str(DB_PATH))
@@ -651,7 +710,7 @@ if st.session_state["last_crawl_summary"]:
             st.code(st.session_state["last_crawl_log"], language="text")
 
 # ---------------------------------------------------------------------------
-# 섹션 분기: 수집 모니터링 · 일일 리포트 vs 공고 검색 · 관리
+# 섹션 분기
 # ---------------------------------------------------------------------------
 if active_section == "수집 모니터링 · 일일 리포트":
     render_monitoring_and_reports_view(config)
@@ -666,6 +725,7 @@ else:
         include_null_career=include_null_career,
         selected_sources=list(selected_sources) if selected_sources else [],
         selected_statuses=list(selected_statuses) if selected_statuses else [],
+        min_match_score=min_match_score,
         bookmarked_only=bookmarked_only,
         recent_7_days_only=recent_7_days_only,
         exclude_expired=exclude_expired,
@@ -673,7 +733,6 @@ else:
         sort_by=st.session_state.get("sort_by_select", SORT_OPTIONS[0]),
     )
 
-    # 상단 요약 KPI 카드
     by_source = stats.get("by_source") or {}
     source_summary_text = (
         " · ".join(f"{src} {cnt}" for src, cnt in by_source.items())
@@ -681,6 +740,7 @@ else:
         else "수집 데이터 없음"
     )
     hidden_cnt = int(stats.get("hidden_count", 0))
+    multi_cnt = int(stats.get("multi_platform_count", 0))
 
     kpi_cols = st.columns(4)
     with kpi_cols[0]:
@@ -703,9 +763,9 @@ else:
         )
     with kpi_cols[2]:
         st.metric(
-            label="즐겨찾기 공고",
+            label="즐겨찾기 · 다중플랫폼",
             value=f"{stats.get('bookmarked_count', 0):,}건",
-            delta=f"경력 추출 {stats.get('career_parsed_count', 0):,}건",
+            delta=f"동시 게재 병합 {multi_cnt:,}건",
             delta_color="off",
             border=True,
             height="stretch",
@@ -724,9 +784,9 @@ else:
         with st.expander("플랫폼별 · 직급별 공고 분포 차트", expanded=False):
             chart_col1, chart_col2 = st.columns(2)
             with chart_col1:
-                st.markdown("**플랫폼별 누적 공고 수**")
-                src_df = (
-                    jobs_df["source"].fillna("미지정").value_counts().rename_axis("플랫폼").reset_index(name="공고 수")
+                st.markdown("**플랫폼별 누적 공고 수 (병합 포함)**")
+                src_df = pd.DataFrame(
+                    [{"플랫폼": k, "공고 수": v} for k, v in by_source.items()]
                 )
                 st.bar_chart(src_df, x="플랫폼", y="공고 수", alt="플랫폼별 누적 채용공고 수 막대 차트")
             with chart_col2:
@@ -743,9 +803,9 @@ else:
 
     st.divider()
 
-    # 목록 컨트롤 바: 정렬, 보기 모드, 엑셀/CSV 다운로드
+    # 목록 컨트롤 바: 정렬(기본 매칭 점수 높은순), 보기 모드, 엑셀/CSV 다운로드
     bar_col1, bar_col2, bar_col3, bar_col4 = st.columns(
-        [2.2, 1.5, 1.1, 1.1],
+        [2.6, 1.4, 1.0, 1.0],
         vertical_alignment="bottom",
     )
     with bar_col1:
@@ -773,6 +833,7 @@ else:
         include_null_career=include_null_career,
         selected_sources=list(selected_sources) if selected_sources else [],
         selected_statuses=list(selected_statuses) if selected_statuses else [],
+        min_match_score=min_match_score,
         bookmarked_only=bookmarked_only,
         recent_7_days_only=recent_7_days_only,
         exclude_expired=exclude_expired,
@@ -804,7 +865,6 @@ else:
             key="btn_download_csv",
         )
 
-    # 공고 리스트 및 상세 뷰
     if filtered_df.empty:
         st.info(
             "현재 필터 조건에 일치하는 공고가 없습니다. 사이드바 필터를 완화하거나 신규 공고 수집을 실행해 보세요.",
@@ -814,7 +874,7 @@ else:
     else:
         st.caption(
             f"필터링 결과: 총 **{len(filtered_df):,}건** "
-            "(행을 클릭해 하단에서 상세 본문·즐겨찾기·지원상태·메모를 관리하거나 우측 버튼으로 즉시 숨김 처리할 수 있습니다.)"
+            "(기본 정렬: 매칭 점수 높은순 · 행을 클릭해 하단에서 점수 근거, 다중 플랫폼 링크, 즐겨찾기·메모를 관리하세요.)"
         )
 
         if view_mode == "테이블 뷰":
@@ -824,16 +884,19 @@ else:
             ]
             display_df = pd.DataFrame(
                 {
+                    "매칭 점수": filtered_df["match_score"].map(format_score_label),
                     "즐겨찾기": filtered_df["is_bookmarked"].map(lambda v: "★" if int(v or 0) == 1 else "☆"),
-                    "플랫폼": filtered_df["source"].fillna(""),
+                    "통합 플랫폼": filtered_df.apply(lambda r: ", ".join(parse_all_sources(r)), axis=1),
                     "진행상태": filtered_df["status"].fillna("미지원"),
                     "기업명": filtered_df["company"].fillna(""),
                     "공고 제목": filtered_df["title"].fillna(""),
                     "요구 경력": filtered_df.apply(format_career_display, axis=1),
                     "분류 직급": filtered_df["position_level"].fillna("일반/미지정"),
+                    "점수 근거": filtered_df["score_details"].fillna("").map(
+                        lambda s: s if len(s) <= 32 else s[:31] + "…"
+                    ),
                     "근무지": filtered_df["location"].fillna(""),
                     "마감일": filtered_df["deadline"].map(format_deadline_display),
-                    "메모": filtered_df["memo"].fillna("").map(lambda m: m if len(m) <= 18 else m[:17] + "…"),
                     "원본 공고": filtered_df["url"].fillna(""),
                     "숨김 관리": filtered_df["is_hidden"].map(
                         lambda v: ":material/visibility: 복구" if int(v or 0) == 1 else ":material/visibility_off: 숨김"
@@ -844,16 +907,17 @@ else:
             selection_event = st.dataframe(
                 display_df,
                 column_config={
+                    "매칭 점수": st.column_config.TextColumn("점수", width="small", pinned=True),
                     "즐겨찾기": st.column_config.TextColumn("관심", width="small"),
-                    "플랫폼": st.column_config.TextColumn("플랫폼", width="small"),
-                    "진행상태": st.column_config.TextColumn("진행상태", width="small"),
+                    "통합 플랫폼": st.column_config.TextColumn("플랫폼", width="small"),
+                    "진행상태": st.column_config.TextColumn("상태", width="small"),
                     "기업명": st.column_config.TextColumn("기업명", width="medium"),
                     "공고 제목": st.column_config.TextColumn("공고 제목", width="large"),
                     "요구 경력": st.column_config.TextColumn("요구 경력", width="small"),
                     "분류 직급": st.column_config.TextColumn("분류 직급", width="small"),
+                    "점수 근거": st.column_config.TextColumn("점수 근거", width="medium"),
                     "근무지": st.column_config.TextColumn("근무지", width="small"),
                     "마감일": st.column_config.TextColumn("마감일", width="small"),
-                    "메모": st.column_config.TextColumn("메모", width="medium"),
                     "원본 공고": st.column_config.LinkColumn(
                         "바로가기",
                         display_text="열기",
@@ -869,8 +933,8 @@ else:
                 hide_index=True,
                 on_select="rerun",
                 selection_mode="single-row",
-                height=420,
-                alt="필터링된 경력직 채용공고 목록 테이블",
+                height=430,
+                alt="매칭 점수 순으로 정렬된 경력직 채용공고 목록 테이블",
                 key="jobs_table",
             )
 
@@ -883,7 +947,8 @@ else:
                     "상세 보기 및 상태·메모 편집 공고 선택",
                     options=job_options,
                     format_func=lambda i: (
-                        f"[{filtered_df.iloc[i]['source']}] "
+                        f"[{int(filtered_df.iloc[i]['match_score'] or 0)}점 | "
+                        f"{', '.join(parse_all_sources(filtered_df.iloc[i]))}] "
                         f"{filtered_df.iloc[i]['company']} — {filtered_df.iloc[i]['title']}"
                     ),
                     key="detail_job_selector",

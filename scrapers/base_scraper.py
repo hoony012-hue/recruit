@@ -318,11 +318,13 @@ class BaseScraper(ABC):
             return matched
 
         if description:
-            # 본문 전체에서 직급/포지션이 명시된 줄 또는 도입부(상위 500자)를 우선 탐색
+            # 본문 전체에서 직급/포지션이 명시된 줄 탐색 (단, '임원 면접' 등 채용절차 문구는 제외)
             relevant_lines = [
                 line
                 for line in description.splitlines()
-                if any(
+                if "면접" not in line
+                and "전형" not in line
+                and any(
                     hint in line
                     for hint in (
                         "모집", "직급", "직책", "직위", "포지션", "자격", "역할",
@@ -330,7 +332,7 @@ class BaseScraper(ABC):
                     )
                 )
             ]
-            candidate_text = "\n".join(relevant_lines[:15]) if relevant_lines else description[:500]
+            candidate_text = "\n".join(relevant_lines[:15]) if relevant_lines else ""
             matched_desc = self._match_position_rules(candidate_text)
             if matched_desc:
                 return matched_desc

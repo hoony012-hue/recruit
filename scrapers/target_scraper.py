@@ -229,6 +229,7 @@ def create_scraper(config: dict[str, Any], site_name: Optional[str] = None) -> B
     from scrapers.incruit_scraper import IncruitScraper
     from scrapers.jobkorea_scraper import JobKoreaScraper
     from scrapers.linkedin_scraper import LinkedInScraper
+    from scrapers.remember_scraper import RememberScraper
     from scrapers.wanted_scraper import WantedScraper
 
     raw_site = site_name if site_name is not None else config.get("target_site", "사람인")
@@ -244,10 +245,12 @@ def create_scraper(config: dict[str, Any], site_name: Optional[str] = None) -> B
         return IncruitScraper(config)
     if normalized in ("링크드인", "linkedin"):
         return LinkedInScraper(config)
+    if normalized in ("리멤버", "remember"):
+        return RememberScraper(config)
 
     raise ValueError(
         f"지원하지 않는 플랫폼입니다: '{raw_site}'. "
-        "지원 목록: '원티드', '사람인', '잡코리아', '인크루트', '링크드인'"
+        "지원 목록: '원티드', '사람인', '잡코리아', '인크루트', '링크드인', '리멤버'"
     )
 
 

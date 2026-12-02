@@ -1,12 +1,13 @@
-# 경력직 채용공고 수집 및 검색 시스템 설정 파일 (3단계 - 자동 수집/모니터링/리포트)
+# 경력직 채용공고 수집 및 검색 시스템 설정 파일 (4단계 - 교차 중복 병합 및 매칭 점수화)
 
-# 활성화할 채용 플랫폼 목록 (지원: "원티드", "사람인", "잡코리아", "인크루트", "링크드인")
+# 활성화할 채용 플랫폼 목록 (지원: "원티드", "사람인", "잡코리아", "인크루트", "링크드인", "리멤버")
 active_sites:
   - "원티드"
   - "사람인"
   - "잡코리아"
   - "인크루트"
   - "링크드인"
+  - "리멤버"
 
 # 1단계 호환용 기본 단일 사이트 설정 (active_sites가 비어있을 때만 참조)
 target_site: "사람인"
@@ -67,6 +68,37 @@ crawl_options:
   page_size: 20                 # 페이지당 공고 수
   timeout: 15                   # HTTP 요청 타임아웃 (초)
   max_retries: 3                # 요청 실패 시 최대 재시도 횟수
+
+scoring_rules:
+  position_weights:
+    "임원/C-Level": 35
+    "팀장/리드": 30
+    "차장/부장": 25
+    "수석/책임/시니어": 20
+    "일반/미지정": 5
+  keyword_weights:
+    high_priority:
+      weight: 15                # 제목 또는 본문 포함 시 항목당 +15점 (중복 없이 1회 합산)
+      keywords:
+        - "전략"
+        - "신사업"
+        - "총괄"
+        - "R&D"
+        - "기획"
+    general_interest:
+      weight: 10                # 제목 또는 본문 포함 시 항목당 +10점 (중복 없이 1회 합산)
+      keywords:
+        - "사업개발"
+        - "BD"
+        - "프로젝트"
+        - "글로벌"
+  career_fit_bonus:
+    meets_min_career: 15        # career_min >= min_career_years 충족 시 가산점
+    unspecified_career: 5       # 경력 무관/미표기(NULL) 시 가산점
+  multi_platform_bonus: 5       # 2개 이상 플랫폼 동시 게재 검증 공고 가산점
+
+dedup_options:
+  similarity_threshold: 0.85    # 동일 기업 내 제목 유사도 병합 기준 (SequenceMatcher)
 
 notification:
   enabled: true
