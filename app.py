@@ -121,11 +121,14 @@ def run_crawler_subprocess(
     selected_sites: list[str],
     max_pages: int,
     fetch_details: bool,
+    keywords: list[str] | None = None,
 ) -> tuple[int, str, int]:
     """main.py를 서브프로세스로 실행하고 실시간 로그와 신규 추가 건수를 반환."""
     cmd = [sys.executable, str(MAIN_SCRIPT), "--max-pages", str(max_pages)]
     if selected_sites:
         cmd.extend(["--sites", *selected_sites])
+    if keywords:
+        cmd.extend(["--keywords", *keywords])
     if not fetch_details:
         cmd.append("--no-details")
 
@@ -555,13 +558,20 @@ with st.sidebar:
         selection_mode="multi",
         key="crawl_sites",
     )
+    default_crawl_kws = ", ".join(config.get("search_keywords") or ["바이오", "스마트팜", "R&D 전략"])
+    crawl_keywords_raw = st.text_input(
+        "수집 키워드 (쉼표 구분)",
+        value=default_crawl_kws,
+        help="원격 대시보드에서도 config.yaml을 열지 않고 수집 키워드를 바로 변경할 수 있습니다.",
+        key="crawl_keywords_input",
+    )
     default_max_pages = int((config.get("crawl_options") or {}).get("max_pages_per_keyword", 10))
     crawl_max_pages = int(
         st.number_input(
             "키워드당 최대 페이지",
             min_value=1,
             max_value=20,
-            value=min(default_max_pages, 3),
+            value=min(default_max_pages, 2),
             help="신규 공고가 없는 페이지에 도달하면 설정값보다 먼저 자동 중단됩니다.",
             key="crawl_max_pages",
         )
@@ -594,14 +604,35 @@ active_section = st.segmented_control(
     key="main_section_selector",
 ) or "공고 검색 · 관리"
 
-if run_crawl_clicked:
+# 클라우드 첫 접속(빈 DB) 시 원클릭 초기 수집 트리거 지원
+quick_start_clicked = False
+if int(stats.get("total", 0)) == 0 and not run_crawl_clicked:
+    with st.container(border=True):
+        qs_left, qs_right = st.columns([3.5, 1.5], vertical_alignment="center")
+        with qs_left:
+            st.markdown("**아직 수집된 채용공고가 없습니다.**")
+            st.caption("Streamlit Cloud 최초 배포 시 로컬 DB는 비어 있습니다. 우측 버튼을 눌러 지금 바로 초기 공고를 수집할 수 있습니다.")
+        with qs_right:
+            quick_start_clicked = st.button(
+                "초기 공고 수집 시작",
+                icon=":material/rocket_launch:",
+                type="primary",
+                width="stretch",
+                key="btn_cloud_quick_start",
+            )
+
+if run_crawl_clicked or quick_start_clicked:
+    parsed_crawl_keywords = [
+        kw.strip() for kw in crawl_keywords_raw.split(",") if kw.strip()
+    ]
     if not crawl_sites:
         st.warning("수집 대상 플랫폼을 최소 1개 이상 선택해 주세요.", title="플랫폼 미선택")
     else:
         rc, full_log, added_cnt = run_crawler_subprocess(
             selected_sites=list(crawl_sites),
-            max_pages=crawl_max_pages,
-            fetch_details=crawl_fetch_details,
+            max_pages=1 if quick_start_clicked else crawl_max_pages,
+            fetch_details=False if quick_start_clicked else crawl_fetch_details,
+            keywords=parsed_crawl_keywords or None,
         )
         st.session_state["last_crawl_log"] = full_log
         if rc == 0:
