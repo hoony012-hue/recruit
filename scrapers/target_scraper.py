@@ -31,10 +31,12 @@ class SaraminScraper(BaseScraper):
         keyword: str,
         max_pages: Optional[int] = None,
         existing_urls: Optional[set[str]] = None,
+        missing_description_urls: Optional[set[str]] = None,
     ) -> list[JobPosting]:
         """키워드에 대해 최대 max_pages 페이지까지 검색 결과를 수집."""
         pages_limit = max_pages if max_pages is not None else self.max_pages_per_keyword
         known_urls = existing_urls if existing_urls is not None else set()
+        missing_desc = missing_description_urls if missing_description_urls is not None else set()
         results: list[JobPosting] = []
 
         for page in range(1, pages_limit + 1):
@@ -58,27 +60,29 @@ class SaraminScraper(BaseScraper):
                 params=params,
                 extra_headers={"Referer": self.SEARCH_URL},
             )
-            page_jobs, raw_count, new_on_page = self._parse_search_page(
+            page_jobs, raw_count, new_on_page, backfill_on_page = self._parse_search_page(
                 response.text,
                 keyword,
                 known_urls,
+                missing_desc,
             )
             logger.info(
-                "[%s] 키워드='%s' %d페이지 파싱 완료: %d건 (신규 URL %d건)",
+                "[%s] 키워드='%s' %d페이지 파싱 완료: %d건 (신규 URL %d건, 본문 보완 %d건)",
                 self.source_name,
                 keyword,
                 page,
                 len(page_jobs),
                 new_on_page,
+                backfill_on_page,
             )
             results.extend(page_jobs)
 
             if raw_count == 0:
                 break
 
-            if self.stop_when_no_new_jobs and known_urls and new_on_page == 0:
+            if self.stop_when_no_new_jobs and known_urls and new_on_page == 0 and backfill_on_page == 0:
                 logger.info(
-                    "[%s] 키워드='%s' %d페이지에 신규 공고 없음 — 조기 중단",
+                    "[%s] 키워드='%s' %d페이지에 신규/본문 보완 공고 없음 — 조기 중단",
                     self.source_name,
                     keyword,
                     page,
@@ -95,38 +99,44 @@ class SaraminScraper(BaseScraper):
         html: str,
         matched_keyword: str,
         known_urls: set[str],
-    ) -> tuple[list[JobPosting], int, int]:
+        missing_desc: set[str],
+    ) -> tuple[list[JobPosting], int, int, int]:
         soup = BeautifulSoup(html, "lxml")
         cards = soup.select("div.item_recruit")
         jobs: list[JobPosting] = []
         new_count = 0
+        backfill_count = 0
 
         for card in cards:
-            parsed, is_new = self._parse_job_card(card, matched_keyword, known_urls)
+            parsed, is_new, is_backfill = self._parse_job_card(card, matched_keyword, known_urls, missing_desc)
             if is_new:
                 new_count += 1
+            elif is_backfill:
+                backfill_count += 1
             if parsed is not None:
                 jobs.append(parsed)
 
-        return jobs, len(cards), new_count
+        return jobs, len(cards), new_count, backfill_count
 
     def _parse_job_card(
         self,
         card: Tag,
         matched_keyword: str,
         known_urls: set[str],
-    ) -> tuple[Optional[JobPosting], bool]:
+        missing_desc: set[str],
+    ) -> tuple[Optional[JobPosting], bool, bool]:
         title_link = card.select_one("h2.job_tit a")
         if not title_link:
-            return None, False
+            return None, False, False
 
         title = self.clean_text(title_link.get_text())
         href = str(title_link.get("href", "")).strip()
         rec_idx, url = self._normalize_job_url(href, card.get("value"))
         if not url or not title:
-            return None, False
+            return None, False, False
 
         is_new = url not in known_urls
+        is_backfill = (not is_new) and (url in missing_desc)
 
         company_el = card.select_one("strong.corp_name a") or card.select_one("strong.corp_name span")
         company = self.clean_text(company_el.get_text()) if company_el else "미기재"
@@ -143,7 +153,7 @@ class SaraminScraper(BaseScraper):
         summary = ", ".join(tag for tag in sector_tags if tag)
 
         description = ""
-        if self.fetch_details and is_new and rec_idx and not self.is_excluded(title):
+        if self.needs_detail_fetch(url, known_urls, missing_desc) and rec_idx and not self.is_excluded(title):
             description = self._fetch_detail(rec_idx, url)
 
         job = self.normalize_job(
@@ -157,7 +167,7 @@ class SaraminScraper(BaseScraper):
             summary=summary,
             description=description,
         )
-        return job, is_new
+        return job, is_new, is_backfill
 
     def _normalize_job_url(self, href: str, card_value: Any) -> tuple[Optional[str], str]:
         """검색 파라미터를 제거한 공고 고유 URL과 rec_idx 반환."""

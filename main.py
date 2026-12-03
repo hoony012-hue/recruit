@@ -95,11 +95,43 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _reclassify_positions_from_rules(config: dict[str, Any], db: JobDatabase) -> int:
+    """개선된 직급 오분류 방지 규칙(협업/보고/유관부서/파트너 제외)을 기존 DB 레코드에 반영."""
+    from scrapers.target_scraper import SaraminScraper
+
+    classifier = SaraminScraper(config)
+    all_jobs = db.get_all_jobs()
+    changed_rows: list[tuple[str, int]] = []
+    for job in all_jobs:
+        new_level = classifier.classify_position_level(
+            str(job.get("title") or ""),
+            "",
+            str(job.get("description") or ""),
+        )
+        if new_level != (job.get("position_level") or "일반/미지정"):
+            changed_rows.append((new_level, int(job["id"])))
+
+    if changed_rows:
+        with db._connect() as conn:
+            conn.executemany("UPDATE jobs SET position_level = ? WHERE id = ?", changed_rows)
+            conn.commit()
+        logging.info("직급 오분류 방지 규칙 재적용 완료: %d건 보정", len(changed_rows))
+    return len(changed_rows)
+
+
 def run_maintenance(config: dict[str, Any], db: JobDatabase) -> tuple[dict[str, Any], dict[str, Any]]:
-    """기존 DB 전체 교차 중복 병합 + 매칭 점수 일괄 재계산 실행."""
+    """기존 DB 전체 직급 보정 + 활성 공고 교차 중복 병합 + 매칭 점수 일괄 재계산 실행."""
+    _reclassify_positions_from_rules(config, db)
     dedup_cfg = config.get("dedup_options") or {}
     threshold = float(dedup_cfg.get("similarity_threshold", 0.85))
-    dedup_result = deduplicate_database(db, similarity_threshold=threshold)
+    active_days = int(dedup_cfg.get("active_window_days", 30))
+    company_aliases = dedup_cfg.get("company_aliases") or {}
+    dedup_result = deduplicate_database(
+        db,
+        similarity_threshold=threshold,
+        company_aliases=company_aliases,
+        active_window_days=active_days,
+    )
     score_result = recalculate_all_scores(db, config)
     return dedup_result, score_result
 
@@ -163,17 +195,19 @@ def run_pipeline(
         raise
 
     existing_urls = db.get_existing_urls()
+    missing_description_urls = db.get_urls_missing_description()
+    company_aliases = (config.get("dedup_options") or {}).get("company_aliases") or {}
     initial_total = len(existing_urls)
 
     print("=" * 78, flush=True)
-    print("경력직 채용공고 다중 사이트 수집 파이프라인 (4단계)", flush=True)
+    print("경력직 채용공고 다중 사이트 수집 파이프라인 (4단계 고도화)", flush=True)
     print(f"- 실행 일시          : {run_at}", flush=True)
     print(f"- 활성 플랫폼        : {', '.join(active_names)}", flush=True)
     print(f"- 검색 키워드        : {', '.join(keywords)}", flush=True)
     print(f"- 제외 키워드        : {', '.join(exclude_keywords)}", flush=True)
-    print(f"- 키워드당 최대 페이지: {max_pages} (신규 공고 없으면 자동 중단)", flush=True)
-    print(f"- 상세 본문 수집     : {'활성화 (신규 URL만)' if fetch_details else '비활성화'}", flush=True)
-    print(f"- 기존 누적 URL 수   : {initial_total}건", flush=True)
+    print(f"- 키워드당 최대 페이지: {max_pages} (신규/본문 보완 대상 없으면 자동 중단)", flush=True)
+    print(f"- 상세 본문 수집     : {'활성화 (신규 + 본문 누락 보완)' if fetch_details else '비활성화'}", flush=True)
+    print(f"- 기존 누적 URL 수   : {initial_total}건 (본문 누락 보완 대상 {len(missing_description_urls)}건)", flush=True)
     print("=" * 78, flush=True)
 
     total_fetched = 0
@@ -199,6 +233,7 @@ def run_pipeline(
                     keyword,
                     max_pages=max_pages,
                     existing_urls=existing_urls,
+                    missing_description_urls=missing_description_urls,
                 )
             except Exception as exc:
                 failed_tasks += 1
@@ -220,6 +255,7 @@ def run_pipeline(
                     job_dict.get("company", ""),
                     job_dict.get("title", ""),
                     job_dict.get("url", ""),
+                    company_aliases=company_aliases,
                 )
                 filtered_jobs.append(job_dict)
 
@@ -231,6 +267,8 @@ def run_pipeline(
 
             for job_dict in filtered_jobs:
                 existing_urls.add(job_dict["url"])
+                if (job_dict.get("description") or "").strip():
+                    missing_description_urls.discard(job_dict["url"])
 
             print(
                 f"  [{scraper.source_name} | {keyword}] 수집 {len(raw_jobs)}건 | "
@@ -339,7 +377,8 @@ def _print_dedup_and_score_summary(
     print("=" * 78, flush=True)
     print(
         f"- 교차 중복 병합 결과      : {dedup_result['before_count']}건 → {dedup_result['after_count']}건 "
-        f"(병합 그룹 {dedup_result['merged_groups']}개, 중복 제거 {dedup_result['removed_duplicates']}건)",
+        f"(활성 비교 {dedup_result.get('active_compared_count', 0)}건 / 아카이브 스킵 {dedup_result.get('skipped_archived_count', 0)}건, "
+        f"병합 그룹 {dedup_result['merged_groups']}개, 중복 제거 {dedup_result['removed_duplicates']}건)",
         flush=True,
     )
     print(f"- 다중 플랫폼 동시 게재    : {dedup_result['multi_platform_count']}건", flush=True)

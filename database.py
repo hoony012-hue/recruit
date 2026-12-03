@@ -173,6 +173,32 @@ class JobDatabase:
                         pass
         return urls
 
+    def get_urls_missing_description(self) -> set[str]:
+        """상세 본문(description)이 비어 있는 기존 공고의 URL 집합 반환 (병합된 all_urls 포함)."""
+        urls: set[str] = set()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT url, all_urls
+                  FROM jobs
+                 WHERE description IS NULL OR TRIM(description) = ''
+                """
+            ).fetchall()
+            for row in rows:
+                if row["url"]:
+                    urls.add(row["url"])
+                raw_map = row["all_urls"] or ""
+                if raw_map and raw_map != "{}":
+                    try:
+                        parsed = json.loads(raw_map)
+                        if isinstance(parsed, dict):
+                            for u in parsed.values():
+                                if u:
+                                    urls.add(str(u))
+                    except ValueError:
+                        pass
+        return urls
+
     @staticmethod
     def _merge_csv_tokens(existing: Optional[str], incoming: Optional[str]) -> str:
         """쉼표 구분 문자열(matched_keyword, all_sources 등)을 순서 유지 중복 제거 병합."""
@@ -444,6 +470,49 @@ class JobDatabase:
                 (normalized, job_id),
             )
             conn.commit()
+
+    def bulk_set_bookmark(self, job_ids: list[int], is_bookmarked: bool) -> int:
+        """선택한 여러 공고의 즐겨찾기 상태를 일괄 변경."""
+        clean_ids = [int(jid) for jid in job_ids]
+        if not clean_ids:
+            return 0
+        placeholders = ",".join("?" for _ in clean_ids)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE jobs SET is_bookmarked = ? WHERE id IN ({placeholders})",
+                [1 if is_bookmarked else 0, *clean_ids],
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+
+    def bulk_set_hidden(self, job_ids: list[int], is_hidden: bool) -> int:
+        """선택한 여러 공고를 일괄 숨김 또는 복구 처리."""
+        clean_ids = [int(jid) for jid in job_ids]
+        if not clean_ids:
+            return 0
+        placeholders = ",".join("?" for _ in clean_ids)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE jobs SET is_hidden = ? WHERE id IN ({placeholders})",
+                [1 if is_hidden else 0, *clean_ids],
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+
+    def bulk_update_status(self, job_ids: list[int], status: str) -> int:
+        """선택한 여러 공고의 지원 진행 상태를 일괄 변경."""
+        clean_ids = [int(jid) for jid in job_ids]
+        if not clean_ids:
+            return 0
+        normalized = status if status in APPLICATION_STATUSES else "미지원"
+        placeholders = ",".join("?" for _ in clean_ids)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE jobs SET status = ? WHERE id IN ({placeholders})",
+                [normalized, *clean_ids],
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
 
     def update_user_fields(
         self,

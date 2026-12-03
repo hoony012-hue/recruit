@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import datetime, timedelta
 from difflib import SequenceMatcher
-from typing import Any
+from typing import Any, Optional
 
+from dashboard_utils import is_deadline_expired
 from database import JobDatabase
 
 logger = logging.getLogger(__name__)
@@ -45,7 +47,6 @@ AGENCY_KEYWORDS: tuple[str, ...] = (
     "headhunt",
 )
 
-# 공고 제목에서 제거할 불필요 말머리/괄호 태그 패턴
 NOISE_BRACKET_PATTERN = re.compile(
     r"[\[\(【]\s*(?:채용|경력|경력직|경력채용|정규직|급구|긴급|수시|수시채용|상시|상시채용|"
     r"단독|대기업|중견기업|상장사|코스피상장사|코스닥상장사|코스피|코스닥|주|유|사|재)\s*[\]\)】]",
@@ -74,8 +75,7 @@ def is_agency_or_private_company(company: str) -> bool:
     return any(tok in lowered for tok in AGENCY_KEYWORDS)
 
 
-def normalize_company(company: str) -> str:
-    """기업명에서 (주), 주식회사, ㈜, Inc., Co., Ltd., 공백 및 특수문자를 제거해 핵심 사명 추출."""
+def _strip_company_raw(company: str) -> str:
     if not company:
         return ""
     text = company.strip()
@@ -85,7 +85,43 @@ def normalize_company(company: str) -> str:
     return text.lower()
 
 
-def normalize_title(title: str, norm_company: str = "") -> str:
+def build_alias_lookup(company_aliases: Optional[dict[str, str]]) -> dict[str, str]:
+    """config.yaml의 company_aliases를 정규화된 key -> 표준 사명 맵으로 변환."""
+    lookup: dict[str, str] = {}
+    if not isinstance(company_aliases, dict):
+        return lookup
+    for raw_k, raw_v in company_aliases.items():
+        norm_k = _strip_company_raw(str(raw_k or ""))
+        norm_v = _strip_company_raw(str(raw_v or ""))
+        if norm_k and norm_v:
+            lookup[norm_k] = norm_v
+    return lookup
+
+
+def normalize_company(
+    company: str,
+    company_aliases: Optional[dict[str, str]] = None,
+) -> str:
+    """기업명에서 법인 표기/공백/특수문자를 제거하고, 한·영 사명 별칭(company_aliases)을 표준 사명으로 통합."""
+    norm = _strip_company_raw(company)
+    if not norm or not company_aliases:
+        return norm
+
+    lookup = build_alias_lookup(company_aliases)
+    # 최대 2단계 별칭 체인 해석 (예: skbiopharmaceuticals -> sk바이오팜)
+    for _ in range(2):
+        mapped = lookup.get(norm)
+        if not mapped or mapped == norm:
+            break
+        norm = mapped
+    return norm
+
+
+def normalize_title(
+    title: str,
+    norm_company: str = "",
+    company_aliases: Optional[dict[str, str]] = None,
+) -> str:
     """공고 제목에서 말머리/괄호 태그, 중복 회사명 접두사, 공백 및 특수문자를 제거해 핵심 제목 추출."""
     if not title:
         return ""
@@ -93,27 +129,30 @@ def normalize_title(title: str, norm_company: str = "") -> str:
     text = NOISE_BRACKET_PATTERN.sub(" ", text)
     text = CORP_SUFFIX_PATTERN.sub(" ", text)
 
-    # 선두 [회사명] 괄호 접두사가 기업명과 일치하면 제거 (예: '[대웅바이오] ...' vs '...')
     if norm_company:
         leading_bracket = re.match(r"^\s*[\[\(【]([^\]\)】]{1,25})[\]\)】]\s*", text)
         if leading_bracket:
-            inner_norm = normalize_company(leading_bracket.group(1))
+            inner_norm = normalize_company(leading_bracket.group(1), company_aliases=company_aliases)
             if inner_norm and (inner_norm in norm_company or norm_company in inner_norm):
                 text = text[leading_bracket.end() :]
 
-    # 후미 일반 접미어('채용 공고', '채용', '모집') 정리
     text = re.sub(r"(?:경력\s*)?(?:수시\s*|상시\s*)?(?:채용\s*공고|채용|모집)\s*$", "", text)
     text = re.sub(r"[^0-9a-zA-Z가-힣]", "", text)
     return text.lower()
 
 
-def build_dedup_key(company: str, title: str, url: str) -> str:
+def build_dedup_key(
+    company: str,
+    title: str,
+    url: str,
+    company_aliases: Optional[dict[str, str]] = None,
+) -> str:
     """교차 중복 판별용 정규화 키 생성 (`정규화기업명::정규화공고핵심제목`)."""
     if is_agency_or_private_company(company):
         return f"url::{url.strip()}"
 
-    norm_comp = normalize_company(company)
-    norm_title = normalize_title(title, norm_company=norm_comp)
+    norm_comp = normalize_company(company, company_aliases=company_aliases)
+    norm_title = normalize_title(title, norm_company=norm_comp, company_aliases=company_aliases)
     if not norm_comp or not norm_title:
         return f"url::{url.strip()}"
 
@@ -127,6 +166,33 @@ def title_similarity(norm_title_a: str, norm_title_b: str) -> float:
     if norm_title_a == norm_title_b:
         return 1.0
     return SequenceMatcher(None, norm_title_a, norm_title_b).ratio()
+
+
+def _is_active_for_dedup(
+    job: dict[str, Any],
+    *,
+    cutoff_dt: datetime,
+    ref_dt: datetime,
+) -> bool:
+    """최근 active_window_days 이내 수집되었거나 미마감 상태인 활성 공고 여부 판별."""
+    deadline = str(job.get("deadline") or "")
+    if not is_deadline_expired(deadline, ref_date=ref_dt):
+        return True
+
+    raw_collected = str(job.get("collected_at") or "").strip()
+    if raw_collected:
+        try:
+            collected_dt = datetime.strptime(raw_collected[:19], "%Y-%m-%d %H:%M:%S")
+            if collected_dt >= cutoff_dt:
+                return True
+        except ValueError:
+            try:
+                collected_dt = datetime.strptime(raw_collected[:10], "%Y-%m-%d")
+                if collected_dt >= cutoff_dt:
+                    return True
+            except ValueError:
+                return True
+    return False
 
 
 def _parse_url_map(record: dict[str, Any]) -> dict[str, str]:
@@ -165,7 +231,6 @@ def _pick_better_deadline(deadlines: list[str]) -> str:
     cleaned = [d.strip() for d in deadlines if d and d.strip()]
     if not cleaned:
         return "상시채용"
-    # 구체적 날짜가 포함된 마감일 우선 (상시채용/채용시보다 우선)
     for d in cleaned:
         if re.search(r"\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[./]\d{1,2}|D-\d+|오늘마감|내일마감", d):
             return d
@@ -174,7 +239,6 @@ def _pick_better_deadline(deadlines: list[str]) -> str:
 
 def _merge_cluster(cluster: list[dict[str, Any]], dedup_key: str) -> tuple[dict[str, Any], list[int]]:
     """동일 공고 클러스터를 1건의 대표 레코드로 병합하고 삭제할 중복 ID 목록 반환."""
-    # 대표 레코드 선정: 상세 본문 길이 > 경력 수치 보유 > 가장 오래된 ID 순
     ordered = sorted(
         cluster,
         key=lambda r: (
@@ -281,8 +345,15 @@ def _merge_cluster(cluster: list[dict[str, Any]], dedup_key: str) -> tuple[dict[
 def deduplicate_database(
     db: JobDatabase,
     similarity_threshold: float = 0.85,
+    company_aliases: Optional[dict[str, str]] = None,
+    active_window_days: int = 30,
+    ref_date: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    """기존 DB 전체 공고에 대해 dedup_key 갱신 및 동일 기업 내 유사도 기반 교차 중복 일괄 병합."""
+    """활성 공고(최근 active_window_days 이내 수집 또는 미마감) 중심 교차 중복 병합 수행.
+
+    - 한·영 사명 별칭(company_aliases)을 적용해 동일 기업 공고를 표준 사명으로 묶음
+    - 오래된 마감 공고(아카이브)는 O(N^2) 비교에서 제외해 DB 누적 시에도 성능 유지
+    """
     all_jobs = db.get_all_jobs()
     before_count = len(all_jobs)
 
@@ -290,27 +361,45 @@ def deduplicate_database(
         return {
             "before_count": 0,
             "after_count": 0,
+            "active_compared_count": 0,
+            "skipped_archived_count": 0,
             "merged_groups": 0,
             "removed_duplicates": 0,
             "multi_platform_count": 0,
             "merged_samples": [],
         }
 
-    # 1) 기업명 기준으로 그룹화 (헤드헌팅/비공개 공고는 URL 기준 단독 유지)
+    now = ref_date or datetime.now()
+    cutoff_dt = now - timedelta(days=max(1, int(active_window_days)))
+
     company_groups: dict[str, list[dict[str, Any]]] = {}
     updates: list[dict[str, Any]] = []
     delete_ids: list[int] = []
     merged_groups = 0
     merged_samples: list[dict[str, Any]] = []
+    active_compared_count = 0
+    skipped_archived_count = 0
 
     for job in all_jobs:
         company = str(job.get("company") or "")
         title = str(job.get("title") or "")
         url = str(job.get("url") or "")
-        dkey = build_dedup_key(company, title, url)
+        dkey = build_dedup_key(company, title, url, company_aliases=company_aliases)
+
+        # 오래된 마감 공고는 유사도 클러스터링 대상에서 제외 (필요 시 dedup_key/all_sources만 보정)
+        if not _is_active_for_dedup(job, cutoff_dt=cutoff_dt, ref_dt=now):
+            skipped_archived_count += 1
+            if not (job.get("dedup_key") or "").strip():
+                rec = dict(job)
+                rec["dedup_key"] = dkey
+                rec["all_sources"] = ", ".join(_parse_sources(job))
+                rec["all_urls"] = json.dumps(_parse_url_map(job), ensure_ascii=False)
+                updates.append(rec)
+            continue
+
+        active_compared_count += 1
 
         if dkey.startswith("url::"):
-            # 헤드헌팅/비공개 공고는 병합 대상에서 분리하되 dedup_key, all_sources, all_urls만 정비
             rec = dict(job)
             rec["dedup_key"] = dkey
             rec["all_sources"] = ", ".join(_parse_sources(job))
@@ -318,14 +407,17 @@ def deduplicate_database(
             updates.append(rec)
             continue
 
-        norm_comp = normalize_company(company)
+        norm_comp = normalize_company(company, company_aliases=company_aliases)
         company_groups.setdefault(norm_comp, []).append(job)
 
-    # 2) 동일 기업 내에서 제목 완전 일치 또는 유사도 >= similarity_threshold 클러스터링
     for norm_comp, group_jobs in company_groups.items():
         clusters: list[tuple[str, list[dict[str, Any]]]] = []
         for job in group_jobs:
-            norm_t = normalize_title(str(job.get("title") or ""), norm_company=norm_comp)
+            norm_t = normalize_title(
+                str(job.get("title") or ""),
+                norm_company=norm_comp,
+                company_aliases=company_aliases,
+            )
             matched_idx = -1
             best_sim = 0.0
             for idx, (rep_title, _) in enumerate(clusters):
@@ -356,12 +448,14 @@ def deduplicate_database(
 
     db.apply_dedup_updates(updates=updates, delete_ids=delete_ids)
     after_count = db.get_total_count()
-    multi_platform_count = sum(1 for u in updates if "," in (u.get("all_sources") or ""))
+    multi_platform_count = int(db.get_summary_stats().get("multi_platform_count", 0))
 
     logger.info(
-        "교차 중복 병합 완료: %d건 -> %d건 (병합 그룹 %d개, 중복 제거 %d건, 다중 플랫폼 공고 %d건)",
+        "교차 중복 병합 완료: %d건 -> %d건 (활성 비교 %d건, 아카이브 스킵 %d건, 병합 그룹 %d개, 중복 제거 %d건, 다중 플랫폼 %d건)",
         before_count,
         after_count,
+        active_compared_count,
+        skipped_archived_count,
         merged_groups,
         len(delete_ids),
         multi_platform_count,
@@ -370,6 +464,8 @@ def deduplicate_database(
     return {
         "before_count": before_count,
         "after_count": after_count,
+        "active_compared_count": active_compared_count,
+        "skipped_archived_count": skipped_archived_count,
         "merged_groups": merged_groups,
         "removed_duplicates": len(delete_ids),
         "multi_platform_count": multi_platform_count,

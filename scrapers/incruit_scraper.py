@@ -13,14 +13,16 @@ logger = logging.getLogger(__name__)
 
 
 class IncruitScraper(BaseScraper):
-    """인크루트(Incruit) 공개 검색 페이지 기반 경력직 채용공고 수집기.
+    """인크루트(Incruit) 공개 검색 페이지 및 상세 본문 수집기.
 
-    - 목록 검색: `https://search.incruit.com/list/search.asp` (`ul.c_row` 파싱, CP949/EUC-KR 인코딩 대응)
-    - 요청 간 2~4초 랜덤 딜레이 적용 (BaseScraper 설정 준수)
+    - 목록 검색: `https://search.incruit.com/list/search.asp` (`ul.c_row` 파싱, CP949/EUC-KR 대응)
+    - 상세 본문: `https://job.incruit.com/jobdb_info/jobpost.asp?job={job_id}` 및
+      내부 본문 iframe(`jobpostcont.asp`)에서 주요업무/자격요건 추출 (신규 또는 본문 누락 공고 한정)
     """
 
     BASE_URL = "https://job.incruit.com"
     SEARCH_URL = "https://search.incruit.com/list/search.asp"
+    DETAIL_URL = "https://job.incruit.com/jobdb_info/jobpost.asp"
     INCRUIT_PAGE_SIZE = 30
 
     REGION_PREFIXES = (
@@ -38,9 +40,11 @@ class IncruitScraper(BaseScraper):
         keyword: str,
         max_pages: Optional[int] = None,
         existing_urls: Optional[set[str]] = None,
+        missing_description_urls: Optional[set[str]] = None,
     ) -> list[JobPosting]:
         pages_limit = max_pages if max_pages is not None else self.max_pages_per_keyword
         known_urls = existing_urls if existing_urls is not None else set()
+        missing_desc = missing_description_urls if missing_description_urls is not None else set()
         results: list[JobPosting] = []
 
         for page in range(1, pages_limit + 1):
@@ -63,27 +67,29 @@ class IncruitScraper(BaseScraper):
                 extra_headers={"Referer": "https://search.incruit.com/"},
             )
             html_text = self._decode_response(response)
-            page_jobs, raw_count, new_on_page = self._parse_search_page(
+            page_jobs, raw_count, new_on_page, backfill_on_page = self._parse_search_page(
                 html_text,
                 keyword,
                 known_urls,
+                missing_desc,
             )
             logger.info(
-                "[%s] 키워드='%s' %d페이지 파싱 완료: %d건 (신규 URL %d건)",
+                "[%s] 키워드='%s' %d페이지 파싱 완료: %d건 (신규 URL %d건, 본문 보완 %d건)",
                 self.source_name,
                 keyword,
                 page,
                 len(page_jobs),
                 new_on_page,
+                backfill_on_page,
             )
             results.extend(page_jobs)
 
             if raw_count == 0:
                 break
 
-            if self.stop_when_no_new_jobs and known_urls and new_on_page == 0:
+            if self.stop_when_no_new_jobs and known_urls and new_on_page == 0 and backfill_on_page == 0:
                 logger.info(
-                    "[%s] 키워드='%s' %d페이지에 신규 공고 없음 — 조기 중단",
+                    "[%s] 키워드='%s' %d페이지에 신규/본문 보완 공고 없음 — 조기 중단",
                     self.source_name,
                     keyword,
                     page,
@@ -112,43 +118,49 @@ class IncruitScraper(BaseScraper):
         html_text: str,
         matched_keyword: str,
         known_urls: set[str],
-    ) -> tuple[list[JobPosting], int, int]:
+        missing_desc: set[str],
+    ) -> tuple[list[JobPosting], int, int, int]:
         soup = BeautifulSoup(html_text, "lxml")
         rows = soup.select("ul.c_row")
         jobs: list[JobPosting] = []
         valid_cards = 0
         new_count = 0
+        backfill_count = 0
 
         for row in rows:
-            parsed, is_new = self._parse_job_row(row, matched_keyword, known_urls)
+            parsed, is_new, is_backfill = self._parse_job_row(row, matched_keyword, known_urls, missing_desc)
             if parsed is None:
                 continue
             valid_cards += 1
             if is_new:
                 new_count += 1
+            elif is_backfill:
+                backfill_count += 1
             jobs.append(parsed)
 
-        return jobs, valid_cards, new_count
+        return jobs, valid_cards, new_count, backfill_count
 
     def _parse_job_row(
         self,
         row: Tag,
         matched_keyword: str,
         known_urls: set[str],
-    ) -> tuple[Optional[JobPosting], bool]:
+        missing_desc: set[str],
+    ) -> tuple[Optional[JobPosting], bool, bool]:
         title_link = row.select_one(".cell_mid .cl_top a[href*='jobpost.asp']") or row.select_one(
             "a[href*='jobpost.asp']"
         )
         if not title_link:
-            return None, False
+            return None, False, False
 
         title = self.clean_text(title_link.get_text())
         href = str(title_link.get("href", "")).strip()
-        url = self._normalize_job_url(href)
+        job_id, url = self._normalize_job_url(href)
         if not url or not title:
-            return None, False
+            return None, False, False
 
         is_new = url not in known_urls
+        is_backfill = (not is_new) and (url in missing_desc)
 
         company_el = (
             row.select_one(".cell_first .cl_top a.cpname")
@@ -167,6 +179,10 @@ class IncruitScraper(BaseScraper):
         ]
         summary = ", ".join(btm_spans)
 
+        description = ""
+        if self.needs_detail_fetch(url, known_urls, missing_desc) and job_id and not self.is_excluded(title):
+            description = self._fetch_detail(job_id, url)
+
         job = self.normalize_job(
             url=url,
             company=company,
@@ -176,20 +192,66 @@ class IncruitScraper(BaseScraper):
             location=location,
             deadline=deadline,
             summary=summary,
+            description=description,
         )
-        return job, is_new
+        return job, is_new, is_backfill
 
-    def _normalize_job_url(self, href: str) -> str:
-        """트래킹 파라미터(`src=...`)를 제거한 인크루트 공고 고유 URL 반환."""
+    def _normalize_job_url(self, href: str) -> tuple[Optional[str], str]:
+        """트래킹 파라미터(`src=...`)를 제거한 인크루트 공고 고유 job_id 및 URL 반환."""
         if not href:
-            return ""
+            return None, ""
         full_url = urljoin(self.BASE_URL, href)
         parsed = urlparse(full_url)
         qs = parse_qs(parsed.query)
         job_id = qs.get("job", [None])[0]
         if job_id:
-            return f"{self.BASE_URL}/jobdb_info/jobpost.asp?job={job_id}"
-        return full_url
+            return job_id, f"{self.BASE_URL}/jobdb_info/jobpost.asp?job={job_id}"
+        return None, full_url
+
+    def _fetch_detail(self, job_id: str, referer: str) -> str:
+        """인크루트 상세 페이지 및 내부 본문 iframe(`jobpostcont.asp`)에서 주요업무/자격요건 추출."""
+        try:
+            resp = self.fetch(
+                self.DETAIL_URL,
+                params={"job": job_id},
+                extra_headers={"Referer": "https://search.incruit.com/"},
+                is_detail=True,
+            )
+            html_text = self._decode_response(resp)
+            soup = BeautifulSoup(html_text, "lxml")
+
+            # 인크루트 상세 본문은 대부분 jobpostcont.asp iframe 내부에 로드됨
+            iframe = soup.select_one("iframe[src*='jobpostcont']") or soup.select_one("iframe[src*='jobpost']")
+            if iframe and iframe.get("src"):
+                iframe_url = urljoin(self.BASE_URL, str(iframe["src"]).strip())
+                iframe_resp = self.fetch(
+                    iframe_url,
+                    extra_headers={"Referer": referer},
+                    is_detail=True,
+                )
+                iframe_html = self._decode_response(iframe_resp)
+                iframe_soup = BeautifulSoup(iframe_html, "lxml")
+                for tag in iframe_soup(["script", "style", "noscript", "iframe"]):
+                    tag.decompose()
+                iframe_text = iframe_soup.get_text("\n", strip=True)
+                if iframe_text and len(iframe_text) >= 40:
+                    return iframe_text
+
+            # iframe이 없거나 본문이 비어 있으면 메인 상세 페이지 본문 영역에서 직접 추출
+            for tag in soup(["script", "style", "noscript", "iframe", "header", "footer", "nav"]):
+                tag.decompose()
+            container = (
+                soup.select_one("div.jobpost_view")
+                or soup.select_one("div#job_view_wrap")
+                or soup.select_one("div.view_content")
+                or soup.select_one("main")
+            )
+            if container:
+                return container.get_text("\n", strip=True)
+            return soup.get_text("\n", strip=True)
+        except Exception as exc:
+            logger.warning("[%s] 상세 본문 조회 실패 (job=%s): %s", self.source_name, job_id, exc)
+            return ""
 
     def _extract_conditions(self, row: Tag) -> tuple[str, str]:
         """`.cell_mid .cl_md` 영역에서 근무지(location)와 경력 조건(career_text) 추출."""

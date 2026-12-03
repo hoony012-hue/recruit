@@ -76,9 +76,11 @@ scoring_rules:
     "차장/부장": 25
     "수석/책임/시니어": 20
     "일반/미지정": 5
+  title_keyword_multiplier: 1.5 # 제목 포함 시 1.5배(반올림 정수), 본문만 포함 시 1.0배
+  max_keyword_score: 60         # 키워드 가산점 합산 상한선 (과도한 점수 편향 방지)
   keyword_weights:
     high_priority:
-      weight: 15                # 제목 또는 본문 포함 시 항목당 +15점 (중복 없이 1회 합산)
+      weight: 15                # 본문 기준 +15점, 제목 포함 시 1.5배(+23점)
       keywords:
         - "전략"
         - "신사업"
@@ -86,7 +88,7 @@ scoring_rules:
         - "R&D"
         - "기획"
     general_interest:
-      weight: 10                # 제목 또는 본문 포함 시 항목당 +10점 (중복 없이 1회 합산)
+      weight: 10                # 본문 기준 +10점, 제목 포함 시 1.5배(+15점)
       keywords:
         - "사업개발"
         - "BD"
@@ -99,6 +101,33 @@ scoring_rules:
 
 dedup_options:
   similarity_threshold: 0.85    # 동일 기업 내 제목 유사도 병합 기준 (SequenceMatcher)
+  active_window_days: 30        # 최근 30일 이내 수집 또는 미마감 활성 공고 중심 클러스터링
+  company_aliases:              # 영문/변형 사명 -> 표준 사명 매핑 (교차 중복 병합 정확도 향상)
+    cjcheiljedang: "cj제일제당"
+    samsungbiologics: "삼성바이오로직스"
+    samsungbioepis: "삼성바이오에피스"
+    celltrion: "셀트리온"
+    celltrionpharm: "셀트리온제약"
+    skbiopharm: "sk바이오팜"
+    skbiopharmaceuticals: "sk바이오팜"
+    skbioscience: "sk바이오사이언스"
+    에스케이바이오사이언스: "sk바이오사이언스"
+    에스케이바이오팜: "sk바이오팜"
+    lottebiologics: "롯데바이오로직스"
+    daewoong: "대웅제약"
+    daewoongbio: "대웅바이오"
+    boryung: "보령"
+    yuhan: "유한양행"
+    hanmi: "한미약품"
+    hanmipharm: "한미약품"
+    lgchem: "lg화학"
+    녹십자: "gc녹십자"
+    gcbiopharma: "gc녹십자"
+    greenlabs: "그린랩스"
+    iocrops: "아이오크롭스"
+    hybe: "하이브"
+    naver: "네이버"
+    kakao: "카카오"
 
 notification:
   enabled: true

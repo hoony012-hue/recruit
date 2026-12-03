@@ -45,6 +45,7 @@ class RememberScraper(BaseScraper):
         keyword: str,
         max_pages: Optional[int] = None,
         existing_urls: Optional[set[str]] = None,
+        missing_description_urls: Optional[set[str]] = None,
     ) -> list[JobPosting]:
         if self._blocked_in_run:
             logger.warning(
@@ -56,6 +57,7 @@ class RememberScraper(BaseScraper):
 
         pages_limit = max_pages if max_pages is not None else self.max_pages_per_keyword
         known_urls = existing_urls if existing_urls is not None else set()
+        missing_desc = missing_description_urls if missing_description_urls is not None else set()
         results: list[JobPosting] = []
 
         for page in range(1, pages_limit + 1):
@@ -81,6 +83,7 @@ class RememberScraper(BaseScraper):
                 break
 
             new_on_page = 0
+            backfill_on_page = 0
             page_jobs: list[JobPosting] = []
             for item in items:
                 if not isinstance(item, dict):
@@ -90,21 +93,24 @@ class RememberScraper(BaseScraper):
                     continue
                 if is_new:
                     new_on_page += 1
+                elif parsed.url in missing_desc:
+                    backfill_on_page += 1
                 page_jobs.append(parsed)
 
             logger.info(
-                "[%s] 키워드='%s' %d페이지 파싱 완료: %d건 (신규 URL %d건)",
+                "[%s] 키워드='%s' %d페이지 파싱 완료: %d건 (신규 URL %d건, 본문 보완 %d건)",
                 self.source_name,
                 keyword,
                 page,
                 len(page_jobs),
                 new_on_page,
+                backfill_on_page,
             )
             results.extend(page_jobs)
 
-            if self.stop_when_no_new_jobs and known_urls and new_on_page == 0:
+            if self.stop_when_no_new_jobs and known_urls and new_on_page == 0 and backfill_on_page == 0:
                 logger.info(
-                    "[%s] 키워드='%s' %d페이지에 신규 공고 없음 — 조기 중단",
+                    "[%s] 키워드='%s' %d페이지에 신규/본문 보완 공고 없음 — 조기 중단",
                     self.source_name,
                     keyword,
                     page,

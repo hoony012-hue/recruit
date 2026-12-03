@@ -735,6 +735,8 @@ if st.session_state["last_crawl_summary"]:
 if active_section == "수집 모니터링 · 일일 리포트":
     render_monitoring_and_reports_view(config)
 else:
+    # 단일 패스로 필터링 및 정렬 수행 (중복 호출 제거)
+    current_sort_by = st.session_state.get("sort_by_select") or SORT_OPTIONS[0]
     filtered_df = filter_and_sort_jobs(
         jobs_df,
         search_query=search_query,
@@ -750,7 +752,7 @@ else:
         recent_7_days_only=recent_7_days_only,
         exclude_expired=exclude_expired,
         show_hidden=show_hidden,
-        sort_by=st.session_state.get("sort_by_select", SORT_OPTIONS[0]),
+        sort_by=current_sort_by,
     )
 
     by_source = stats.get("by_source") or {}
@@ -829,12 +831,12 @@ else:
         vertical_alignment="bottom",
     )
     with bar_col1:
-        sort_by = st.segmented_control(
+        st.segmented_control(
             "정렬 기준",
             options=SORT_OPTIONS,
             default=SORT_OPTIONS[0],
             key="sort_by_select",
-        ) or SORT_OPTIONS[0]
+        )
     with bar_col2:
         view_mode = st.segmented_control(
             "보기 방식",
@@ -842,24 +844,6 @@ else:
             default="테이블 뷰",
             key="view_mode_select",
         ) or "테이블 뷰"
-
-    filtered_df = filter_and_sort_jobs(
-        jobs_df,
-        search_query=search_query,
-        search_mode=search_mode,
-        exclude_query=exclude_query,
-        selected_positions=list(selected_positions) if selected_positions else [],
-        career_range=career_range,
-        include_null_career=include_null_career,
-        selected_sources=list(selected_sources) if selected_sources else [],
-        selected_statuses=list(selected_statuses) if selected_statuses else [],
-        min_match_score=min_match_score,
-        bookmarked_only=bookmarked_only,
-        recent_7_days_only=recent_7_days_only,
-        exclude_expired=exclude_expired,
-        show_hidden=show_hidden,
-        sort_by=sort_by,
-    )
 
     timestamp_str = datetime.now().strftime("%Y%m%d_%H%M")
     with bar_col3:
@@ -930,7 +914,7 @@ else:
     else:
         st.caption(
             f"필터링 결과: 총 **{len(filtered_df):,}건** "
-            "(기본 정렬: 매칭 점수 높은순 · 행을 클릭해 하단에서 점수 근거, 다중 플랫폼 링크, 즐겨찾기·메모를 관리하세요.)"
+            "(좌측 체크박스로 여러 공고를 선택해 즐겨찾기·숨김·지원상태를 일괄 처리하거나, 단일 선택으로 하단 상세 패널을 확인하세요.)"
         )
 
         if view_mode == "테이블 뷰":
@@ -938,6 +922,9 @@ else:
                 (int(row["id"]), int(row.get("is_hidden") or 0))
                 for _, row in filtered_df.iterrows()
             ]
+            # 테이블 상단에 일괄 처리 툴바 슬롯 예약
+            bulk_action_slot = st.container()
+
             display_df = pd.DataFrame(
                 {
                     "매칭 점수": filtered_df["match_score"].map(format_score_label),
@@ -988,20 +975,86 @@ else:
                 },
                 hide_index=True,
                 on_select="rerun",
-                selection_mode="single-row",
+                selection_mode="multi-row",
                 height=430,
                 alt="매칭 점수 순으로 정렬된 경력직 채용공고 목록 테이블",
                 key="jobs_table",
             )
 
             selected_rows = selection_event.selection.rows if selection_event else []
-            if selected_rows:
+            selected_job_ids = [
+                int(filtered_df.iloc[idx]["id"])
+                for idx in selected_rows
+                if 0 <= idx < len(filtered_df)
+            ]
+
+            with bulk_action_slot:
+                if selected_job_ids:
+                    with st.container(border=True):
+                        b_col1, b_col2, b_col3, b_col4, b_col5 = st.columns(
+                            [1.5, 1.2, 1.1, 1.3, 1.3],
+                            vertical_alignment="bottom",
+                        )
+                        with b_col1:
+                            st.markdown(f"**선택 공고 {len(selected_job_ids)}건 일괄 처리**")
+                        with b_col2:
+                            if st.button(
+                                "즐겨찾기 등록",
+                                icon=":material/star:",
+                                type="secondary",
+                                width="stretch",
+                                key="btn_bulk_bookmark",
+                            ):
+                                updated_cnt = JobDatabase(DB_PATH).bulk_set_bookmark(selected_job_ids, True)
+                                refresh_data_cache()
+                                st.toast(f"{updated_cnt}건 즐겨찾기 등록 완료", icon=":material/star:")
+                                st.rerun()
+                        with b_col3:
+                            if st.button(
+                                "숨김 처리",
+                                icon=":material/visibility_off:",
+                                type="secondary",
+                                width="stretch",
+                                key="btn_bulk_hide",
+                            ):
+                                updated_cnt = JobDatabase(DB_PATH).bulk_set_hidden(selected_job_ids, True)
+                                refresh_data_cache()
+                                st.toast(f"{updated_cnt}건 숨김 처리 완료", icon=":material/visibility_off:")
+                                st.rerun()
+                        with b_col4:
+                            bulk_target_status = st.selectbox(
+                                "일괄 변경 지원 상태",
+                                options=APPLICATION_STATUS_OPTIONS,
+                                label_visibility="collapsed",
+                                key="bulk_status_select",
+                            )
+                        with b_col5:
+                            if st.button(
+                                "지원상태 일괄 변경",
+                                icon=":material/sync_alt:",
+                                type="primary",
+                                width="stretch",
+                                key="btn_bulk_status",
+                            ):
+                                updated_cnt = JobDatabase(DB_PATH).bulk_update_status(
+                                    selected_job_ids, bulk_target_status
+                                )
+                                refresh_data_cache()
+                                st.toast(
+                                    f"{updated_cnt}건 지원상태를 '{bulk_target_status}'(으)로 변경했습니다.",
+                                    icon=":material/check_circle:",
+                                )
+                                st.rerun()
+
+            if len(selected_rows) == 1:
                 selected_idx = selected_rows[0]
             else:
+                default_detail_idx = selected_rows[0] if selected_rows else 0
                 job_options = list(range(len(filtered_df)))
                 selected_idx = st.selectbox(
                     "상세 보기 및 상태·메모 편집 공고 선택",
                     options=job_options,
+                    index=default_detail_idx if default_detail_idx < len(job_options) else 0,
                     format_func=lambda i: (
                         f"[{int(filtered_df.iloc[i]['match_score'] or 0)}점 | "
                         f"{', '.join(parse_all_sources(filtered_df.iloc[i]))}] "

@@ -99,12 +99,25 @@ class BaseScraper(ABC):
         keyword: str,
         max_pages: Optional[int] = None,
         existing_urls: Optional[set[str]] = None,
+        missing_description_urls: Optional[set[str]] = None,
     ) -> list[JobPosting]:
         """키워드 기반 채용공고 검색 및 정규화된 JobPosting 리스트 반환.
 
-        existing_urls가 주어지면 이미 저장된 URL에 대한 불필요한 상세 요청을 생략하고,
-        stop_when_no_new_jobs=True일 때 페이지 내 신규 URL이 0건이면 조기 중단한다.
+        - existing_urls에 없는 신규 공고와 missing_description_urls에 포함된 본문 누락 공고에 대해
+          상세 본문 수집을 수행한다.
+        - stop_when_no_new_jobs=True일 때 신규 및 본문 보완 대상이 모두 0건이면 조기 중단한다.
         """
+
+    def needs_detail_fetch(
+        self,
+        url: str,
+        known_urls: set[str],
+        missing_desc_urls: set[str],
+    ) -> bool:
+        """신규 URL이거나 기존 DB에 본문이 누락된 URL이면 상세 수집 대상으로 판정."""
+        if not self.fetch_details or not url:
+            return False
+        return (url not in known_urls) or (url in missing_desc_urls)
 
     def _build_session(self) -> requests.Session:
         session = requests.Session()
@@ -300,6 +313,20 @@ class BaseScraper(ABC):
                         return level
         return None
 
+    # 본문 직급 탐색 시 타 부서/상급자 지칭 문맥(오분류 유발 라인) 제외 키워드
+    DESC_POSITION_EXCLUDE_TOKENS: tuple[str, ...] = (
+        "면접",
+        "전형",
+        "협업",
+        "보고",
+        "유관부서",
+        "유관 부서",
+        "파트너",
+        "소통",
+        "커뮤니케이션",
+        "협의",
+    )
+
     def classify_position_level(
         self,
         title: str,
@@ -309,7 +336,8 @@ class BaseScraper(ABC):
         """공고 제목, 요약 태그, 상세 본문에서 position_rules에 따라 직급 분류.
 
         1) 제목 + 요약 우선 매칭
-        2) 미매칭 시 상세 본문(상단 및 직급/포지션 문맥)에서 보조 매칭
+        2) 미매칭 시 상세 본문에서 모집 직급/포지션 문맥 라인 탐색
+           (단, '면접', '협업', '보고', '유관부서', '파트너' 등 오분류 문맥 라인 제외)
         3) 매칭 없으면 '일반/미지정' 반환
         """
         primary = f"{title or ''} {summary or ''}".strip()
@@ -318,12 +346,10 @@ class BaseScraper(ABC):
             return matched
 
         if description:
-            # 본문 전체에서 직급/포지션이 명시된 줄 탐색 (단, '임원 면접' 등 채용절차 문구는 제외)
             relevant_lines = [
                 line
                 for line in description.splitlines()
-                if "면접" not in line
-                and "전형" not in line
+                if not any(excl in line for excl in self.DESC_POSITION_EXCLUDE_TOKENS)
                 and any(
                     hint in line
                     for hint in (
